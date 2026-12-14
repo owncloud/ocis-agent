@@ -8,6 +8,9 @@
 # Every setting comes from the environment at run time; AGENT_MASTER_KEY must
 # be passed in (for example with an env_file of mode 0600), never baked in.
 # The database lives in /data (a volume); the root filesystem can be read-only.
+# The licence notices of the linked Go modules and of Go itself are in
+# /licenses (index: /licenses/INDEX.txt); the project's own LICENSE and NOTICE
+# are in /usr/share/doc/ocis-agent.
 
 # The base images are pinned by tag only. To pin them by digest, append it to
 # the image reference, e.g. FROM alpine:${ALPINE_VERSION}@sha256:<digest>; get
@@ -22,6 +25,9 @@ COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 COPY backend/ ./
 RUN go build -ldflags='-s -w' -o /out/ocis-agent ./cmd/ocis-agent
+# the licence notices of exactly the modules linked into the binary, plus Go's
+# own (make third-party-licenses does the same); fails on a module without one
+RUN sh scripts/third-party-licenses.sh /out/ocis-agent /out/licenses .
 
 FROM alpine:${ALPINE_VERSION}
 # a fixed non-root uid/gid so a host directory mounted at /data can be chowned to it
@@ -32,6 +38,8 @@ RUN addgroup -S -g 10001 ocis-agent \
 	&& chmod 0700 /data
 COPY --from=build /out/ocis-agent /usr/local/bin/ocis-agent
 COPY LICENSE NOTICE /usr/share/doc/ocis-agent/
+# third-party notices: /licenses/<module path>/<file>, listed in /licenses/INDEX.txt
+COPY --from=build /out/licenses /licenses
 
 LABEL org.opencontainers.image.title="ocis-agent" \
 	org.opencontainers.image.description="Always-on personal agent sidecar for ownCloud Infinite Scale" \

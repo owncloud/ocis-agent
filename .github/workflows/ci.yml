@@ -17,6 +17,7 @@ jobs:
           go-version-file: backend/go.mod
       - run: make backend-vet
       - run: make backend-test
+      - run: make third-party-licenses-test
 
   frontend:
     runs-on: ubuntu-latest
@@ -45,3 +46,7 @@ jobs:
           docker run --rm --read-only --tmpfs /data:uid=10001,gid=10001,mode=0700 \
             -e AGENT_MASTER_KEY="$(openssl rand -base64 32)" -e AGENT_OCIS_URL=https://ocis.example.test \
             ocis-agent:ci migrate
+      - name: licence notices in /licenses
+        run: |
+          docker run --rm --entrypoint cat ocis-agent:ci /licenses/INDEX.txt
+          docker run --rm --entrypoint test ocis-agent:ci -s /licenses/go/LICENSE

@@ -31,4 +31,11 @@ if (!existsSync(jsDir) || !jsFiles(jsDir).some((f) => /\.agent-main\s*\{/.test(r
   process.exit(1)
 }
 
+// written by scripts/third-party-notices.mjs; the build fails earlier if a bundled package has no licence
+const notices = join(dist, 'THIRD_PARTY_LICENSES.txt')
+if (!existsSync(notices) || !/^Third-party software/.test(readFileSync(notices, 'utf8'))) {
+  console.error('check-dist: THIRD_PARTY_LICENSES.txt is missing')
+  process.exit(1)
+}
+
 console.log(`check-dist: ok (${manifest.entrypoint})`)
