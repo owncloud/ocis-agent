@@ -12,6 +12,14 @@ import (
 
 const noAnswer = "(no answer)"
 
+// ownsLink checks that a link is a private link on the env's oCIS origin.
+func ownsLink(env tools.Env) func(string) bool {
+	if env.Files == nil {
+		return nil
+	}
+	return env.Files.OwnsLink
+}
+
 // turn makes one model call and records it. stop means the job was released
 // (final answer, a limit, a model error); otherwise the new assistant message
 // holds tool calls to process, and shown reports whether the streamed text
@@ -69,8 +77,11 @@ func (r *Runner) turn(ctx context.Context, claim store.Claim, env tools.Env, cp 
 	cp.Messages = append(cp.Messages, msg)
 	cp.Turns++
 	cp.Counted = nil // the previous turn's calls are all resolved
+	var files map[string]CitedFile
 	if len(calls) == 0 {
 		cp.Answer = msg.Content
+		files = verifiedFiles(cp.Files, ownsLink(env))
+		cp.Citations = resolveCitations(cp.Answer, files)
 	}
 	raw, err := cp.Marshal()
 	if err != nil {
@@ -79,7 +90,10 @@ func (r *Runner) turn(ctx context.Context, claim store.Claim, env tools.Env, cp 
 	if len(calls) == 0 {
 		// the step, the answer and the release (which clears the partial)
 		// in one transaction
-		return true, r.end(ctx, claim, ending{state: store.JobSucceeded, checkpoint: raw, step: &step, answer: cp.Answer})
+		return true, r.end(ctx, claim, ending{
+			state: store.JobSucceeded, checkpoint: raw, step: &step, answer: cp.Answer,
+			files: files,
+		})
 	}
 	if p != nil {
 		// the calls take a while: show all the text before them meanwhile

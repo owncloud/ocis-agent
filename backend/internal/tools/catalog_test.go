@@ -21,7 +21,7 @@ func defaultRegistry(t *testing.T) *Registry {
 
 func TestCatalogHasExactlyTheV1Tools(t *testing.T) {
 	got := strings.Join(defaultRegistry(t).Names(), ",")
-	want := "files.copy,files.create_folder,files.delete,files.list,files.list_spaces,files.move,files.overwrite,files.read_text,files.recent_changes,files.stat,files.write_new,memory.list,memory.read,memory.write"
+	want := "files.copy,files.create_folder,files.delete,files.list,files.list_spaces,files.move,files.overwrite,files.read_text,files.recent_changes,files.search,files.stat,files.write_new,memory.list,memory.read,memory.write"
 	if got != want {
 		t.Fatalf("tools = %s\nwant    %s", got, want)
 	}
@@ -31,8 +31,8 @@ func TestCatalogHasExactlyTheV1Tools(t *testing.T) {
 func TestClassificationTable(t *testing.T) {
 	want := map[string]Risk{
 		"files.list_spaces": RiskRead, "files.list": RiskRead, "files.stat": RiskRead, "files.read_text": RiskRead,
-		"files.recent_changes": RiskRead,
-		"memory.list":          RiskRead, "memory.read": RiskRead,
+		"files.recent_changes": RiskRead, "files.search": RiskRead,
+		"memory.list": RiskRead, "memory.read": RiskRead,
 		"files.create_folder": RiskWrite, "files.write_new": RiskWrite, "files.move": RiskWrite, "files.copy": RiskWrite,
 		"memory.write":    RiskWrite,
 		"files.overwrite": RiskDestructive, "files.delete": RiskDestructive,
@@ -146,6 +146,7 @@ func TestEveryToolSurfacesAnUnauthorizedAnswer(t *testing.T) {
 		"files.stat":           {prepare: `{"path":"/docs/a.md"}`, exec: `{"path":"/docs/a.md"}`, execCalls: true},
 		"files.read_text":      {prepare: `{"path":"/docs/a.md"}`, exec: `{"path":"/docs/a.md"}`, execCalls: true},
 		"files.recent_changes": {prepare: `{}`, exec: `{}`, execCalls: true},
+		"files.search":         {prepare: `{"query":"a"}`, exec: `{"query":"a"}`, execCalls: true},
 		"files.create_folder":  {prepare: `{"path":"/docs/new"}`, exec: `{"path":"/docs/new"}`, rec: `{"path":"/docs/new"}`, prepareCalls: true, execCalls: true},
 		"files.write_new":      {prepare: `{"path":"/docs/n.md","content":"c"}`, exec: `{"path":"/docs/n.md","content":"c"}`, rec: `{"path":"/docs/a.md","content":"c"}`, prepareCalls: true, execCalls: true},
 		"files.overwrite":      {prepare: `{"path":"/docs/a.md","content":"c"}`, exec: `{"path":"/docs/a.md","content":"c"}`, rec: `{"path":"/docs/a.md","content":"c"}`, prepareCalls: true, execCalls: true},

@@ -1,4 +1,4 @@
-import type { Approval, Job, JobDetail, Step } from '../api/types'
+import type { Approval, Citation, Job, JobDetail, Step } from '../api/types'
 import { apiErr, json } from './fixtures'
 import type { Call, Handler } from './server'
 
@@ -50,6 +50,7 @@ export interface JobsState {
   jobs: Job[] // newest first
   steps: Record<string, Step[]>
   answers: Record<string, string>
+  citations?: Record<string, Citation[]>
   approvals: Record<string, Approval[]> // pending approvals per job
   cancel?: Response // the response of every cancel while set
 }
@@ -86,7 +87,7 @@ export const jobsHandler =
     if (one && c.method === 'GET') {
       const j = st.jobs.find((x) => x.id === decodeURIComponent(one[1]))
       if (!j) return apiErr(404, 'not_found')
-      const d: JobDetail = { ...j, steps: st.steps[j.id] ?? [], answer: st.answers[j.id] ?? '' }
+      const d: JobDetail = { ...j, steps: st.steps[j.id] ?? [], answer: st.answers[j.id] ?? '', citations: st.citations?.[j.id] ?? [] }
       return json(d)
     }
     const cancel = /^\/jobs\/([^/]+)\/cancel$/.exec(c.path)

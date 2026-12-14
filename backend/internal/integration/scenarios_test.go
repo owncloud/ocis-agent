@@ -6,10 +6,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
+	"path"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/owncloud/ocis-agent/backend/internal/tools"
 )
 
 // jobTimeout bounds how long a scenario waits for a job: the fake model
@@ -70,6 +74,7 @@ func TestDevStack(t *testing.T) {
 	t.Run("unenrol", func(t *testing.T) { scenarioUnenrol(t, h) })
 	t.Run("audit verify and export", func(t *testing.T) { scenarioAudit(t, h) })
 	t.Run("memory edit and conflict", func(t *testing.T) { scenarioMemory(t, h) })
+	t.Run("search and cite a file", func(t *testing.T) { scenarioSearch(t, h) })
 
 	if errs := h.llm.errors(); len(errs) > 0 {
 		t.Errorf("the fake model got requests it could not answer: %v", errs)
@@ -603,4 +608,136 @@ func scenarioMemory(t *testing.T, h *harness) {
 	if err != nil || st != http.StatusOK || string(body) != "second\n" {
 		t.Fatalf("the note in oCIS: %d %q %v", st, body, err)
 	}
+}
+
+// (i) the model finds a file with oCIS search and cites it; the answer's
+// message carries the citation with the private link oCIS reports for it.
+func scenarioSearch(t *testing.T, h *harness) {
+	h.enrol(t)
+	token := strings.Trim(marker(), "[]")
+	probe := "/" + testFilePrefix + token + "-contract.txt"
+	h.track(probe)
+	if st, _, err := h.dav(http.MethodPut, probe, []byte("probe"), nil); err != nil || st/100 != 2 {
+		t.Fatalf("put %s: %d %v", probe, st, err)
+	}
+	t.Cleanup(func() { h.davDelete(t, probe) })
+
+	id, link := h.fileIDAndLink(t, probe)
+	ref := tools.RefOf(id)
+
+	// oCIS indexes asynchronously: ask again until the agent's search (with
+	// its app token) finds the file
+	var conv string
+	var sent sentDoc
+	for attempt := 1; ; attempt++ {
+		m := marker()
+		h.llm.on(m, func(req llmRequest) llmTurn {
+			if res := req.toolResults(); len(res) > 0 {
+				return llmTurn{Text: "The contract is [[file:" + ref + "]]. Unknown: [[file:f00000000]]."}
+			}
+			return llmTurn{Tool: "files.search", Args: map[string]string{"query": token}}
+		})
+		conv = h.conversation(t)
+		sent = h.send(t, conv, "Where is the contract? "+m)
+		h.waitJob(t, sent.Job.ID, "succeeded")
+		reqs := h.llm.requests(m)
+		if len(reqs) != 2 {
+			t.Fatalf("the model was asked %d time(s), want 2", len(reqs))
+		}
+		res := strings.Join(reqs[1].toolResults(), "\n")
+		if !strings.Contains(res, `<data source="search"`) {
+			t.Fatalf("the search result is not a fenced search block: %q", res)
+		}
+		if strings.Contains(res, "\t"+ref+"\t"+probe) {
+			break
+		}
+		if attempt == 15 {
+			t.Fatalf("oCIS search did not list the probe with its ref in time: %q", res)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	var msgs struct {
+		Messages []struct {
+			Role      string `json:"role"`
+			Content   string `json:"content"`
+			JobID     string `json:"job_id"`
+			Citations []struct {
+				Ref    string `json:"ref"`
+				FileID string `json:"file_id"`
+				Name   string `json:"name"`
+				Link   string `json:"link"`
+			} `json:"citations"`
+		} `json:"messages"`
+	}
+	h.expect(t, http.StatusOK, http.MethodGet, "/conversations/"+conv+"/messages", nil, &msgs)
+	found := false
+	for _, msg := range msgs.Messages {
+		if msg.Role == "user" && len(msg.Citations) != 0 {
+			t.Fatalf("a question with citations: %+v", msg)
+		}
+		if msg.Role != "assistant" || msg.JobID != sent.Job.ID {
+			continue
+		}
+		found = true
+		if len(msg.Citations) != 1 {
+			t.Fatalf("citations: %+v", msg.Citations)
+		}
+		c := msg.Citations[0]
+		if c.Ref != ref || c.FileID != id || c.Name != path.Base(probe) || c.Link != link {
+			t.Fatalf("citation %+v, want id %s link %s", c, id, link)
+		}
+	}
+	if !found {
+		t.Fatalf("no answer: %+v", msgs.Messages)
+	}
+
+	// the Tasks detail of the job shows the same citation with the answer
+	var detail struct {
+		Answer    string `json:"answer"`
+		Citations []struct {
+			Ref  string `json:"ref"`
+			Link string `json:"link"`
+		} `json:"citations"`
+	}
+	h.expect(t, http.StatusOK, http.MethodGet, "/jobs/"+sent.Job.ID, nil, &detail)
+	if len(detail.Citations) != 1 || detail.Citations[0].Ref != ref || detail.Citations[0].Link != link {
+		t.Fatalf("job detail citations: %+v", detail.Citations)
+	}
+
+	// a follow-up cites the file from the history, without a new search
+	m := marker()
+	h.llm.on(m, func(llmRequest) llmTurn { return llmTurn{Text: "It is still [[file:" + ref + "]]."} })
+	follow := h.send(t, conv, "And where was it? "+m)
+	h.waitJob(t, follow.Job.ID, "succeeded")
+	h.expect(t, http.StatusOK, http.MethodGet, "/conversations/"+conv+"/messages", nil, &msgs)
+	found = false
+	for _, msg := range msgs.Messages {
+		if msg.Role == "assistant" && msg.JobID == follow.Job.ID {
+			found = true
+			if len(msg.Citations) != 1 || msg.Citations[0].Ref != ref || msg.Citations[0].Link != link {
+				t.Fatalf("follow-up citations: %+v", msg.Citations)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no follow-up answer: %+v", msgs.Messages)
+	}
+}
+
+// fileIDAndLink reads oc:fileid and oc:privatelink of p.
+func (h *harness) fileIDAndLink(t *testing.T, p string) (string, string) {
+	t.Helper()
+	body := []byte(`<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/><oc:privatelink/></d:prop></d:propfind>`)
+	st, b, err := h.dav("PROPFIND", p, body, map[string]string{"Depth": "0"})
+	if err != nil || st != http.StatusMultiStatus {
+		t.Fatalf("PROPFIND %s: %d %v", p, st, err)
+	}
+	var ms struct {
+		ID   string `xml:"response>propstat>prop>fileid"`
+		Link string `xml:"response>propstat>prop>privatelink"`
+	}
+	if err := xml.Unmarshal(b, &ms); err != nil || ms.ID == "" || ms.Link == "" {
+		t.Fatalf("PROPFIND %s: %v %q", p, err, b)
+	}
+	return ms.ID, ms.Link
 }

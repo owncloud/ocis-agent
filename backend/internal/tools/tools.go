@@ -103,10 +103,13 @@ type Block struct {
 
 // Result is what a tool call returns. Summary is built only from numbers and
 // constants, never from file names or content; those go into Blocks.
+// Files lists the files the blocks name with their ref, so the runner can
+// resolve the model's citations; names and paths in it are untrusted.
 type Result struct {
-	Summary string  `json:"summary"`
-	Blocks  []Block `json:"blocks,omitempty"`
-	Diff    string  `json:"diff,omitempty"`
+	Summary string    `json:"summary"`
+	Blocks  []Block   `json:"blocks,omitempty"`
+	Diff    string    `json:"diff,omitempty"`
+	Files   []FileRef `json:"files,omitempty"`
 }
 
 // PreviewDoc is what the approval UI shows for a call, computed from the

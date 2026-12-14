@@ -51,7 +51,7 @@
 
         <section v-if="detail?.answer" class="agent-job-detail-answer-section agent-surface" aria-labelledby="agent-job-answer-h">
           <h3 id="agent-job-answer-h" class="agent-card-title" v-text="$gettext('Answer')" />
-          <div class="agent-job-detail-answer"><MarkdownBlock :text="detail.answer" /></div>
+          <div class="agent-job-detail-answer"><MarkdownBlock :text="detail.answer" :citations="citations" /></div>
         </section>
 
         <section class="agent-job-detail-steps" aria-labelledby="agent-job-steps-h">
@@ -152,8 +152,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
 import { useGettext } from 'vue3-gettext'
+import { PLATFORM_KEY } from '../../platform'
+import { resolveCitations } from '../../util/citations'
 import TextBlock from '../../components/TextBlock.vue'
 import MarkdownBlock from '../../components/MarkdownBlock.vue'
 import InlineApprovals from '../approvals/InlineApprovals.vue'
@@ -200,6 +202,9 @@ const partial = computed(() => {
   if (st !== ('thinking' satisfies PartialState) && st !== ('writing' satisfies PartialState)) return null
   return { text: typeof j.partial === 'string' ? j.partial : '', state: st }
 })
+// the files the answer cites, linked only on the oCIS origin
+const origin = inject(PLATFORM_KEY, null)?.ocisOrigin ?? ''
+const citations = computed(() => resolveCitations(jobs.detail?.citations, origin))
 const reason = computed(() => errorText(String(job.value?.error ?? ''), $gettext))
 
 const tokensText = (i: number, o: number) =>

@@ -16,6 +16,7 @@ export const makePlatform = (overrides: Partial<Platform> = {}): FakePlatform =>
   const base = {
     getToken: vi.fn<() => string | undefined>(() => 'test-token'),
     backendUrl: '/agent-api/v1',
+    ocisOrigin: 'https://ocis.example',
     fetch: vi.fn<typeof fetch>(async () => new Response('{}', { status: 200 })),
     notify: vi.fn<Platform['notify']>(),
     confirm: vi.fn<Platform['confirm']>(async () => true),

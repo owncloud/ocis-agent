@@ -377,3 +377,18 @@ describe('parseMarkdown performance', () => {
     }
   })
 })
+
+describe('citation markers', () => {
+  it('parses [[file:<ref>]] as a cite node and nothing else', () => {
+    const p = parse('See [[file:f0123abcd]], **[[file:f1111aaaa]]** and `[[file:f2222bbbb]]`.')
+    const c = (p[0] as { t: 'p'; c: MdInline[] }).c
+    expect(c[0]).toEqual(T('See '))
+    expect(c[1]).toEqual({ t: 'cite', ref: 'f0123abcd' })
+    expect(c[3]).toEqual({ t: 'strong', c: [{ t: 'cite', ref: 'f1111aaaa' }] })
+    expect(c[5]).toEqual({ t: 'code', v: '[[file:f2222bbbb]]' })
+    for (const s of ['[[file:F0123ABCD]]', '[[file:f0123abc]]', '[[file:f0123abcde]]', '[[ file:f0123abcd]]', '[[file:f0123abcd]', '[[link:f0123abcd]]']) {
+      const q = parse(s)
+      expect(JSON.stringify(q), s).not.toContain('"cite"')
+    }
+  })
+})

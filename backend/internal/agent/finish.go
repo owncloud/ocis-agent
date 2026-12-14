@@ -32,6 +32,8 @@ type ending struct {
 	step       *store.JobStep  // recorded in the same transaction, if set
 	events     []audit.Event   // appended in the same transaction
 	answer     string          // the final answer of a succeeded job
+	// files are the verified files the answer may cite (verifiedFiles)
+	files map[string]CitedFile
 }
 
 // lost reports an error that means the job is no longer ours.

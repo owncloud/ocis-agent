@@ -305,7 +305,8 @@ The job (fields as above) plus its timeline and final answer:
   "id": "…", "state": "succeeded", "…": "…",
   "steps": [{"n": 2, "kind": "tool", "tool": "files.list", "call_id": "c1", "status": "done",
              "tokens_in": 0, "tokens_out": 0, "summary": "…", "approval_id": "", "created_at": "…"}],
-  "answer": "…"
+  "answer": "…",
+  "citations": []
 }
 ```
 
@@ -313,7 +314,8 @@ The job (fields as above) plus its timeline and final answer:
 off by the length limit, or `failed` for a call that failed but still reported usage, which is
 charged like any other) or `tool` (a tool call, with `status` such as
 `done`, `failed`, `unknown`, `rejected` or `denied`). `summary` (untrusted, capped) is tool-made text; `answer` (untrusted, capped) is the model's final
-answer, empty while there is none.
+answer, empty while there is none. `citations` are the files the answer cites, as in a message
+(below), for every kind of job (`[]` while there is no answer or it cites none).
 
 ### POST /agent-api/v1/jobs/{id}/cancel
 
@@ -452,7 +454,8 @@ Message object:
 
 ```json
 {"id": "…", "role": "user", "content": "…", "job_id": "…", "created_at": "…",
- "job": {"id": "…", "state": "succeeded", "error": "", "partial": "", "partial_state": ""}}
+ "job": {"id": "…", "state": "succeeded", "error": "", "partial": "", "partial_state": ""},
+ "citations": []}
 ```
 
 `role` is `user`, `assistant` or `system`; `content` is untrusted (capped at 64 KiB). `job` is the
@@ -460,6 +463,27 @@ current state of the job answering a user message (null for other roles): a job 
 any answer (cancelled, or failed by the reaper), so show its state and error instead of waiting.
 While the job is `running`, `partial` and `partial_state` are its unfinished answer as in the job
 object (untrusted, empty in every other state); refetch on a `messages` change.
+
+`citations` lists the files an `assistant` answer cites (`[]` for every other message and for
+answers stored before citations existed):
+
+```json
+{"ref": "f1a2b3c4d", "file_id": "<drive id>!<item id>", "name": "contract.pdf",
+ "link": "https://ocis.example.com/f/<drive id>%21<item id>"}
+```
+
+The model cites a file by writing the marker `[[file:<ref>]]` in its answer; it never writes
+links. Tools that return files (`files.search`, `files.list`, `files.stat`, `files.read_text`,
+`files.recent_changes`) list a `ref` per file, derived from the oCIS file id. When the answer is
+stored, the runner resolves only markers that name a file the same job's own tool results showed
+the model, or that an earlier answer of the same conversation replayed to the model cited (its
+stored citation, checked again), and only with a private link (`oc:privatelink`, or built from
+the file id like oCIS does) on the `AGENT_OCIS_URL` origin; every other marker stays as it is in
+`content`, and clients show it as a plain "file" chip, never as the raw marker. Each file
+is listed once, in the order of its first marker, at most 50. `name` is untrusted (render it as
+plain text); `link` opens the file in oCIS Web and works only for people who already have access.
+Clients replace a marker with a link only for an entry of `citations`, and only after checking
+that `link` is on the oCIS origin they run on.
 
 ### POST /agent-api/v1/conversations
 

@@ -16,7 +16,11 @@
       </header>
       <div class="agent-msg-content">
         <span v-if="systemText" v-text="systemText" />
-        <MarkdownBlock v-else-if="kind === 'assistant'" :text="String(message.content ?? '')" />
+        <MarkdownBlock
+          v-else-if="kind === 'assistant'"
+          :text="String(message.content ?? '')"
+          :citations="citations"
+        />
         <TextBlock v-else :text="message.content" />
       </div>
 
@@ -25,8 +29,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
 import { useGettext } from 'vue3-gettext'
+import { PLATFORM_KEY } from '../../platform'
+import { resolveCitations } from '../../util/citations'
 import TextBlock from '../../components/TextBlock.vue'
 import MarkdownBlock from '../../components/MarkdownBlock.vue'
 import { formatTime } from '../../util/format'
@@ -34,10 +40,17 @@ import { errorText } from '../../util/reasons'
 import type { Message } from '../../api/types'
 
 // MessageBubble shows one message: a question, an answer or a system notice.
-// Answers render a safe Markdown subset as text-only elements; everything
-// else is plain text. The state of a question's job is shown by ReplyState.
+// Answers render a safe Markdown subset as text-only elements, plus file
+// chips for the files the server resolved as citations; everything else is
+// plain text. The state of a question's job is shown by ReplyState.
 const props = defineProps<{ message: Message }>()
 const { $gettext } = useGettext()
+// without a platform (or an unknown origin) citations show without a link
+const origin = inject(PLATFORM_KEY, null)?.ocisOrigin ?? ''
+// only an answer's citations: markers in questions and notices stay text
+const citations = computed(() =>
+  props.message.role === 'assistant' ? resolveCitations(props.message.citations, origin) : []
+)
 
 const kind = computed(() => {
   const r = props.message.role

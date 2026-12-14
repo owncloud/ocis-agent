@@ -1036,3 +1036,22 @@ func TestSendMessageWakesTheQueueAfterTheCommit(t *testing.T) {
 		t.Errorf("wakes = %v, want one after the commit", w.committed)
 	}
 }
+
+func TestMessageViewsCarryTheCitationsOfAssistantMessages(t *testing.T) {
+	c := store.Citation{Ref: "f0123abcd", FileID: "d$s!1", Name: "a.txt", Link: "https://ocis.example/f/d$s%211"}
+	v := messageViewOf(store.Message{Role: store.RoleAssistant, Content: "[[file:f0123abcd]]", Citations: []store.Citation{c}})
+	if len(v.Citations) != 1 || v.Citations[0] != (citationView{Ref: c.Ref, FileID: c.FileID, Name: c.Name, Link: c.Link}) {
+		t.Fatalf("citations = %+v", v.Citations)
+	}
+	for _, m := range []store.Message{
+		{Role: store.RoleUser, Content: "x", Citations: []store.Citation{c}},
+		{Role: store.RoleSystem, Content: "x", Citations: []store.Citation{c}},
+		{Role: store.RoleAssistant, Content: "old answer"},
+	} {
+		v := messageViewOf(m)
+		b, _ := json.Marshal(v)
+		if v.Citations == nil || len(v.Citations) != 0 || !strings.Contains(string(b), `"citations":[]`) {
+			t.Fatalf("%s: %s", m.Role, b)
+		}
+	}
+}

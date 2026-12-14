@@ -49,8 +49,8 @@ func TestListShowsEntriesInABlockAndOnlyCountsInTheSummary(t *testing.T) {
 		t.Fatalf("content = %q", res.Blocks[0].Content)
 	}
 	for _, l := range lines {
-		if got := strings.Count(l, "\t"); got != 4 {
-			t.Fatalf("line %q has %d tabs, want 4", l, got)
+		if got := strings.Count(l, "\t"); got != 5 {
+			t.Fatalf("line %q has %d tabs, want 5", l, got)
 		}
 	}
 	// sorted by path: the upper-case name sorts before "a.md"

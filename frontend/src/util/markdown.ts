@@ -11,6 +11,7 @@ export type MdInline =
   | { t: 'strong' | 'em' | 'del'; c: MdInline[] }
   | { t: 'link'; label: MdInline[]; url: string; title?: string }
   | { t: 'image'; alt: string; url: string; title?: string }
+  | { t: 'cite'; ref: string } // a [[file:<ref>]] citation marker; the renderer decides what it shows
   | { t: 'br' }
 export type MdAlign = 'left' | 'center' | 'right' | null
 export type MdBlock =
@@ -85,6 +86,16 @@ type LinkScan =
   | { k: 'noclose' } // no closing bracket before the end of the text
   | { k: 'end'; label: string } // `[label](ur` cut off by the end of the text
   | { k: 'fail' }
+
+// citeAt returns the ref of a citation marker [[file:f<8 hex>]] at i.
+const CITE_OPEN = '[[file:'
+const CITE_LEN = CITE_OPEN.length + 9 + 2
+const CITE_REF = /^f[0-9a-f]{8}$/
+const citeAt = (text: string, i: number): string | null => {
+  if (!text.startsWith(CITE_OPEN, i) || text.slice(i + CITE_OPEN.length + 9, i + CITE_LEN) !== ']]') return null
+  const ref = text.slice(i + CITE_OPEN.length, i + CITE_OPEN.length + 9)
+  return CITE_REF.test(ref) ? ref : null
+}
 
 // scanLink looks at `[label](url "title")` starting at the `[` at index open.
 const scanLink = (text: string, open: number): LinkScan => {
@@ -190,6 +201,7 @@ const finalize = (src: Item[], ctx: Ctx, baseDepth: number): MdInline[] => {
       case 'code':
       case 'link':
       case 'image':
+      case 'cite':
       case 'br':
         count(ctx)
         f.out.push(it)
@@ -340,6 +352,14 @@ const parseInline = (text: string, ctx: Ctx, closeOpen: boolean, baseDepth: numb
         break
       }
       case '[': {
+        const ref = citeAt(text, i)
+        if (ref !== null) {
+          flush(i)
+          items.push({ t: 'cite', ref })
+          i += CITE_LEN
+          ts = i
+          break
+        }
         const sc = scanLink(text, i)
         if (sc.k === 'ok') {
           flush(i)

@@ -228,6 +228,10 @@ func (r *Runner) applyOutcome(ctx context.Context, claim store.Claim, env tools.
 		return r.runError(ctx, claim, tool, err)
 	}
 	text, truncated := RenderResult(tool, out.State.String(), out.Result, out.Reason)
+	if out.State == approvals.OutcomeDone && len(truncated) == 0 {
+		// the model saw every block: their files may be cited
+		cp.noteFiles(out.Result.Files)
+	}
 	if tool == memoryRead {
 		for _, key := range truncated {
 			if name, ok := strings.CutPrefix(key, "memory:"); ok {

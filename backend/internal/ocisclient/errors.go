@@ -20,6 +20,9 @@ var (
 	ErrNotDir      = errors.New("ocisclient: not a directory")
 	ErrTooLarge    = errors.New("ocisclient: response too large")
 	ErrInvalidPath = errors.New("ocisclient: invalid path")
+	// ErrInvalidQuery: a search the client refuses to send (a term that
+	// could change the query's scope or structure, or a bad limit).
+	ErrInvalidQuery = errors.New("ocisclient: invalid search query")
 	// ErrMalformed: oCIS sent a response that cannot be trusted or parsed,
 	// such as a PROPFIND href with a control character or outside the space.
 	ErrMalformed       = errors.New("ocisclient: malformed response")

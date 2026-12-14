@@ -229,7 +229,7 @@ func TestRecentChangesNamesStayInsideTheBlock(t *testing.T) {
 		}
 	}
 	for _, l := range recentLines(t, res) {
-		if strings.Count(l, "\t") != 4 {
+		if strings.Count(l, "\t") != 5 {
 			t.Fatalf("line %q has a forged column", l)
 		}
 	}

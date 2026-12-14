@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/owncloud/ocis-agent/backend/internal/llm"
+	"github.com/owncloud/ocis-agent/backend/internal/store"
 )
 
 const (
@@ -29,6 +30,12 @@ type Checkpoint struct {
 	// A new turn starts with an empty set.
 	Counted map[string]bool `json:"counted,omitempty"`
 	Answer  string          `json:"answer,omitempty"`
+	// Files are the files the job's tool results showed the model, by ref:
+	// the only files an answer can cite.
+	Files map[string]CitedFile `json:"files,omitempty"`
+	// Citations are the files Answer cites, resolved against the verified
+	// Files when the job succeeds (the job view shows them with the answer).
+	Citations []store.Citation `json:"citations,omitempty"`
 }
 
 // ParseCheckpoint decodes a stored checkpoint. Empty input, "null" and "{}"
@@ -45,7 +52,7 @@ func ParseCheckpoint(raw json.RawMessage) (Checkpoint, error) {
 	var keys map[string]json.RawMessage
 	_ = json.Unmarshal(t, &keys) // already known to be an object
 	if _, hasV := keys["v"]; !hasV && cp.V == 0 && len(cp.Messages) == 0 && cp.NextCall == 0 &&
-		cp.Turns == 0 && len(cp.Seen) == 0 && len(cp.Counted) == 0 && cp.Answer == "" {
+		cp.Turns == 0 && len(cp.Seen) == 0 && len(cp.Counted) == 0 && cp.Answer == "" && len(cp.Files) == 0 && len(cp.Citations) == 0 {
 		return Checkpoint{V: 1, Seen: map[string]int{}}, nil
 	}
 	if cp.V != 1 {
