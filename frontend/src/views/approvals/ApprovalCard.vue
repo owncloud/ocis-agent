@@ -207,7 +207,7 @@ import RiskBadge from '../../components/RiskBadge.vue'
 import OutcomeBlock from './OutcomeBlock.vue'
 import ReorgBody from './ReorgBody.vue'
 import LazyDetails from '../../components/LazyDetails.vue'
-import { allItemIds, reorgCounts } from './reorg'
+import { allItemIds } from './reorg'
 import { countsLine } from './reorgText'
 import { APPID } from '../../appid'
 import { usePlatform } from '../../platform'
@@ -215,7 +215,7 @@ import { useAgentStore } from '../../stores/agent'
 import { formatDuration, formatTime } from '../../util/format'
 import { visibleText } from '../../util/visibleText'
 import { quote, targetsOf } from './targets'
-import { isItemsCall, needsConfirm, useDecisions } from './decisions'
+import { isItemsCall, isUndoCall, itemCounts, needsConfirm, useDecisions } from './decisions'
 import { useApprovalFocus } from './focus'
 import type { Approval, ApprovalState, Decision, Risk } from '../../api/types'
 
@@ -284,10 +284,10 @@ const compactReorg = computed(() => compactView.value && isItemsCall(shown.value
 // reviewFirst: the compact form offers no Approve for a proposal that
 // moves items to the trash; it is approved from the full review only
 const reviewFirst = computed(() => compactReorg.value && decisions.needsReview(shown.value))
-const compactCounts = computed(() => (compactReorg.value ? reorgCounts(shown.value.args) : null))
+const compactCounts = computed(() => (compactReorg.value ? itemCounts(shown.value) : null))
 const compactCountsText = computed(() =>
   compactCounts.value
-    ? countsLine(compactCounts.value, $ngettext, interpolate)
+    ? countsLine(compactCounts.value, $ngettext, interpolate, isUndoCall(shown.value))
     : $gettext('The changes could not be read. Review them in full.')
 )
 // compactSelectable: its items can be ticked (not for an ended job's)
@@ -313,7 +313,7 @@ const approveLabel = computed(() => {
 })
 
 // reorg: the preview is a proposal of items with before/after trees
-// (files.reorganize), shown as trees whose items can be ticked.
+// (files.reorganize, files.undo), shown as trees whose items can be ticked.
 const reorg = computed(() => decisions.drawable(shown.value))
 const nothingTicked = computed(
   () => pending.value && decisions.selectable(shown.value) && decisions.selection(shown.value).size === 0

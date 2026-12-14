@@ -116,7 +116,7 @@ func TestAFinalAnswerSucceedsTheJob(t *testing.T) {
 		r.Messages[1].Role != llm.RoleUser || r.Messages[1].Content != "what is 2+2?" {
 		t.Errorf("messages = %+v", r.Messages)
 	}
-	if r.Model != modelDefault || r.MaxTokens != DefaultConfig().MaxTokens || len(r.Tools) != len(f.reg.Names()) {
+	if r.Model != modelDefault || r.MaxTokens != DefaultConfig().MaxTokens || len(r.Tools) != len(f.reg.ModelNames()) {
 		t.Errorf("model %q, max tokens %d, %d tools", r.Model, r.MaxTokens, len(r.Tools))
 	}
 	for i, spec := range f.reg.Specs() {

@@ -158,19 +158,24 @@ type OutcomeResult struct {
 }
 
 // OutcomeItem is the record of one item of a call with items
-// (tools.ItemRecord): op, paths, ETag before and after, trash key,
+// (tools.ItemRecord): op, paths, ETag before and after, trash key, file
+// id, superseded version, the reversed item (undo),
 // status (done, skipped, failed or unknown), reason and observed.
 type OutcomeItem struct {
-	ID         string `json:"id"`
-	Op         string `json:"op"`
-	Path       string `json:"path,omitempty"`
-	From       string `json:"from,omitempty"`
-	To         string `json:"to,omitempty"`
-	ETagBefore string `json:"etag_before,omitempty"`
-	ETagAfter  string `json:"etag_after,omitempty"`
-	TrashKey   string `json:"trash_key,omitempty"`
-	Status     string `json:"status"`
-	Reason     string `json:"reason,omitempty"`
+	ID         string   `json:"id"`
+	Op         string   `json:"op"`
+	Path       string   `json:"path,omitempty"`
+	From       string   `json:"from,omitempty"`
+	To         string   `json:"to,omitempty"`
+	ETagBefore string   `json:"etag_before,omitempty"`
+	ETagAfter  string   `json:"etag_after,omitempty"`
+	TrashKey   string   `json:"trash_key,omitempty"`
+	FileID     string   `json:"file_id,omitempty"`
+	Version    string   `json:"version,omitempty"`
+	Ref        string   `json:"ref,omitempty"`
+	Also       []string `json:"also,omitempty"`
+	Status     string   `json:"status"`
+	Reason     string   `json:"reason,omitempty"`
 	// Observed: done because the target state was found, not performed by
 	// this attempt (an earlier attempt's work or the user's).
 	Observed bool `json:"observed,omitempty"`

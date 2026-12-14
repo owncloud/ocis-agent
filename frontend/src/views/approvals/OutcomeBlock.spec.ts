@@ -48,6 +48,26 @@ describe('OutcomeBlock item records', () => {
     expect(done.findAll('li').map((li) => li.text())).toEqual(['Done New folder /D/Inv', 'Done Move /D/a.pdf to /D/Inv/a.pdf'])
   })
 
+  it('names the records of an undo, with its file ids, versions and refs left out', async () => {
+    const w = mount(OutcomeBlock, {
+      props: {
+        outcome: outcome([
+          { id: 'u1', ref: 'a1/3', op: 'restore', path: '/D/Old', trash_key: 'k1', status: 'done' },
+          { id: 'u2', ref: 'a2', op: 'restore_version', path: '/D/c.md', file_id: 'f4', version: 'v4', status: 'skipped', reason: 'it was changed since' },
+          { id: 'u3', ref: 'a1/1', op: 'trash', path: '/D/New', status: 'skipped', reason: 'kept: the folder is not empty' }
+        ])
+      }
+    })
+    expect(w.findAll('.agent-outcome-open > li').map((li) => li.text())).toEqual([
+      'Skipped Restore the earlier version /D/c.md — it was changed since',
+      'Skipped To the trash /D/New — kept: the folder is not empty'
+    ])
+    await openDone(w)
+    expect(w.find('.agent-outcome-donelist li').text()).toBe('Done Restore from the trash /D/Old')
+    expect(w.text()).not.toContain('f4')
+    expect(w.text()).not.toContain('a1/3')
+  })
+
   it('marks an item found already done rather than performed', async () => {
     const rec = { id: '1', op: 'mkdir', path: '/D/Inv', status: 'done', observed: true } as ItemRecord
     const w = mount(OutcomeBlock, { props: { outcome: outcome([rec]) } })

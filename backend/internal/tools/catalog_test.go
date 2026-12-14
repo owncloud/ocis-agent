@@ -21,7 +21,7 @@ func defaultRegistry(t *testing.T) *Registry {
 
 func TestCatalogHasExactlyTheV1Tools(t *testing.T) {
 	got := strings.Join(defaultRegistry(t).Names(), ",")
-	want := "files.copy,files.create_folder,files.delete,files.list,files.list_spaces,files.move,files.overwrite,files.read_text,files.recent_changes,files.reorganize,files.stat,files.write_new,memory.list,memory.read,memory.write"
+	want := "files.copy,files.create_folder,files.delete,files.list,files.list_spaces,files.move,files.overwrite,files.read_text,files.recent_changes,files.reorganize,files.stat,files.undo,files.write_new,memory.list,memory.read,memory.write"
 	if got != want {
 		t.Fatalf("tools = %s\nwant    %s", got, want)
 	}
@@ -37,6 +37,7 @@ func TestClassificationTable(t *testing.T) {
 		"memory.write":    RiskWrite,
 		"files.overwrite": RiskDestructive, "files.delete": RiskDestructive,
 		"files.reorganize": RiskDestructive, // the highest risk an item can have
+		"files.undo":       RiskDestructive, // likewise
 	}
 	r := defaultRegistry(t)
 	for _, name := range r.Names() {
@@ -159,6 +160,12 @@ func TestEveryToolSurfacesAnUnauthorizedAnswer(t *testing.T) {
 			exec:    `{"base":"/docs","items":[{"id":"1","op":"trash","path":"/docs/a.md"}]}`,
 			rec:     `{"base":"/docs","items":[{"id":"1","op":"trash","path":"/docs/a.md"}]}`, prepareCalls: true, execCalls: true,
 			target: `{"1":"\"etag\""}`,
+		},
+		"files.undo": {
+			prepare:      `{"job":"01JAPPRVXX0000000000000000","items":[{"id":"1","ref":"01JAPPRVXX0000000000000000/1","op":"trash","path":"/docs/a.md","etag":"\"e\""}]}`,
+			exec:         `{"job":"01JAPPRVXX0000000000000000","items":[{"id":"1","ref":"01JAPPRVXX0000000000000000/1","op":"trash","path":"/docs/a.md","etag":"\"e\""}]}`,
+			rec:          `{"job":"01JAPPRVXX0000000000000000","items":[{"id":"1","ref":"01JAPPRVXX0000000000000000/1","op":"trash","path":"/docs/a.md","etag":"\"e\""}]}`,
+			prepareCalls: true, execCalls: true,
 		},
 		"memory.list":  {prepare: `{}`, exec: `{}`, execCalls: true},
 		"memory.read":  {prepare: `{"name":"profile.md"}`, exec: `{"name":"profile.md"}`, execCalls: true},

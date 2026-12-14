@@ -1,8 +1,17 @@
 <template>
   <div class="agent-reorg">
+    <div v-if="isUndo" class="agent-reorg-head">
+      <h4 class="agent-reorg-title" v-text="$gettext('Undo the changes of an earlier task')" />
+      <router-link
+        v-if="preview.job"
+        class="agent-reorg-undone"
+        :to="{ name: `${APPID}-tasks-job`, params: { id: preview.job } }"
+        v-text="$gettext('Open the undone task')"
+      />
+    </div>
     <div class="agent-reorg-bar">
       <p class="agent-reorg-counts" v-text="countsText" />
-      <div class="agent-reorg-views" role="group" :aria-label="$gettext('Show as')">
+      <div v-if="!preview.treesOmitted" class="agent-reorg-views" role="group" :aria-label="$gettext('Show as')">
         <oc-button
           appearance="raw"
           size="small"
@@ -47,11 +56,20 @@
       />
       <span
         class="agent-reorg-hint"
-        v-text="$gettext('Untick what you do not want. Unticking a new folder also unticks everything that goes into it.')"
+        v-text="
+          isUndo
+            ? $gettext('Untick what you do not want. Unticking a restored folder also unticks everything that goes back into it.')
+            : $gettext('Untick what you do not want. Unticking a new folder also unticks everything that goes into it.')
+        "
       />
     </div>
 
-    <div v-if="view === 'tree'" class="agent-reorg-trees">
+    <p
+      v-if="preview.treesOmitted"
+      class="agent-reorg-omitted"
+      v-text="$gettext('This undo is too large to draw as trees; its changes are listed in order.')"
+    />
+    <div v-if="view === 'tree' && !preview.treesOmitted" class="agent-reorg-trees">
       <section class="agent-reorg-side agent-reorg-before">
         <h4 class="agent-label" aria-hidden="true" v-text="$gettext('Before')" />
         <ReorgTree
@@ -97,8 +115,14 @@
     </ol>
 
     <section v-if="preview.cannotUndo.length > 0" class="agent-reorg-cannot agent-notice agent-notice--warning">
-      <h4 v-text="interpolate($gettext('Cannot be undone (%{count})'), { count: preview.cannotUndo.length }, true)" />
-      <p v-text="$gettext('These items are not part of the proposal and stay as they are.')" />
+      <h4 v-text="interpolate($gettext('Cannot be undone (%{count})'), { count: preview.cannotUndoTotal }, true)" />
+      <p
+        v-text="
+          isUndo
+            ? $gettext('These changes are not part of the undo and stay as they are.')
+            : $gettext('These items are not part of the proposal and stay as they are.')
+        "
+      />
       <ul>
         <li v-for="(c, i) in preview.cannotUndo" :key="i">
           <ItemLine :op="c.op ?? ''" :path="c.path" :from="c.from" :to="c.to" />{{ ' — ' }}<TextBlock
@@ -107,6 +131,13 @@
           />
         </li>
       </ul>
+      <p
+        v-if="preview.cannotUndoTotal > preview.cannotUndo.length"
+        class="agent-reorg-cannot-more"
+        v-text="
+          interpolate($gettext('… and %{count} more'), { count: preview.cannotUndoTotal - preview.cannotUndo.length }, true)
+        "
+      />
     </section>
   </div>
 </template>
@@ -118,23 +149,48 @@ import TextBlock from '../../components/TextBlock.vue'
 import ReorgTree from './ReorgTree.vue'
 import ItemLine from './ItemLine.vue'
 import { useDecisions } from './decisions'
-import { allItemIds, buildTree, dependencies, parseReorgPreview, reorgCounts, setItems, type ReorgItem, type ReorgPreview } from './reorg'
+import {
+  allItemIds,
+  buildTree,
+  countOps,
+  dependencies,
+  parseReorgPreview,
+  setItems,
+  UNDO_ACTION,
+  type ReorgItem,
+  type ReorgPreview
+} from './reorg'
 import { countsLine } from './reorgText'
-import type { Approval, ItemOp } from '../../api/types'
+import { isUndoCall, itemCounts } from './decisions'
+import { APPID } from '../../appid'
+import type { Approval } from '../../api/types'
 
-// ReorgReview shows a proposal with items (files.reorganize, later undo)
+// ReorgReview shows a proposal with items (files.reorganize, files.undo)
 // as before and after trees side by side (stacked on narrow screens), or
 // as the flat list in order, drawn from the preview alone. With editable
 // (a pending approval that can be decided) every item and folder can be
 // ticked; the choice lives in the shared decisions, so Approve sends only
 // the ticked items. Items an undo cannot restore (preview.cannot_undo) are
-// listed apart and never ticked.
+// listed apart and never ticked. An undo says so and links to the undone
+// task (preview.job).
 const props = defineProps<{ approval: Approval; editable: boolean }>()
 const { $gettext, $ngettext, interpolate } = useGettext()
 const decisions = useDecisions()
 
-const EMPTY: ReorgPreview = { base: '/', items: [], before: [], after: [], cannotUndo: [] }
+const EMPTY: ReorgPreview = {
+  action: '',
+  job: '',
+  base: '/',
+  items: [],
+  before: [],
+  after: [],
+  cannotUndo: [],
+  cannotUndoTotal: 0,
+  treesOmitted: false
+}
 const preview = computed(() => parseReorgPreview(props.approval.preview) ?? EMPTY)
+// isUndo: an undo proposal, by its tool or the preview's action
+const isUndo = computed(() => isUndoCall(props.approval) || preview.value.action === UNDO_ACTION)
 // argIds: the item ids of the arguments (what the server runs and
 // subsets); tree nodes and list entries of other ids get no checkbox
 const argIds = computed(() => {
@@ -190,12 +246,8 @@ const untickAll = () => toggle([...argIds.value], false)
 // countsText counts the items of the arguments (what runs), else those of
 // the preview
 const countsText = computed(() => {
-  const c = reorgCounts(props.approval.args) ?? {
-    mkdir: preview.value.items.filter((it) => it.op === ('mkdir' satisfies ItemOp)).length,
-    move: preview.value.items.filter((it) => it.op === ('move' satisfies ItemOp)).length,
-    trash: preview.value.items.filter((it) => it.op === ('trash' satisfies ItemOp)).length
-  }
-  return countsLine(c, $ngettext, interpolate)
+  const c = itemCounts(props.approval) ?? countOps(preview.value.items)
+  return countsLine(c, $ngettext, interpolate, isUndo.value)
 })
 
 const tickedText = computed(() =>

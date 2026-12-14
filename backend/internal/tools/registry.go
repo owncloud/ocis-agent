@@ -53,11 +53,27 @@ func (r *Registry) Names() []string {
 	return names
 }
 
-// Specs returns a description of every tool, sorted by name.
+// ModelNames returns the names of the tools offered to the model (Specs),
+// sorted: what a skill may name.
+func (r *Registry) ModelNames() []string {
+	var out []string
+	for _, n := range r.Names() {
+		if !IsInternal(r.tools[n]) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Specs returns a description of every tool offered to the model, sorted by
+// name: internal tools (IsInternal) are left out.
 func (r *Registry) Specs() []Spec {
 	out := make([]Spec, 0, len(r.tools))
 	for _, n := range r.Names() {
 		t := r.tools[n]
+		if IsInternal(t) {
+			continue
+		}
 		out = append(out, Spec{
 			Name: n, Description: t.Description(), Schema: t.Schema(),
 			Risk: t.Risk(nil).String(), AutoAllowed: t.AutoAllowed(),

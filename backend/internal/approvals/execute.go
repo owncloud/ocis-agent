@@ -529,13 +529,13 @@ func (x *Executor) exec(ctx context.Context, claim store.Claim, env tools.Env, j
 const notRunNotAllowed = "this tool is no longer available in this job; the action was not run"
 
 // allowed is ErrNotAllowed for a tool outside the job's set (read from the
-// database).
+// database) or one its trigger kind excludes (jobAllows).
 func allowed(tx store.Tx, claim store.Claim, tool string) error {
 	sk, err := tx.GetJobSkill(claim.Job.UserID, claim.Job.ID)
 	if err != nil {
 		return fmt.Errorf("approvals: read the job's tools: %w", err)
 	}
-	if !sk.Allows(tool) {
+	if !jobAllows(claim.Job, sk, tool) {
 		return fmt.Errorf("%w: %s", ErrNotAllowed, tool)
 	}
 	return nil

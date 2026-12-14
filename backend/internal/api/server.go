@@ -253,6 +253,7 @@ func (s *Server) routes() {
 	s.handle("GET /agent-api/v1/jobs", s.listJobs)
 	s.handle("GET /agent-api/v1/jobs/{id}", s.getJob)
 	s.handle("POST /agent-api/v1/jobs/{id}/cancel", s.cancelJob)
+	s.handle("POST /agent-api/v1/jobs/{id}/undo", s.undoJob)
 	s.handle("GET /agent-api/v1/approvals", s.listApprovals)
 	s.handle("GET /agent-api/v1/approvals/{id}", s.getApproval)
 	s.handle("POST /agent-api/v1/approvals/{id}/decision", s.decideApproval)

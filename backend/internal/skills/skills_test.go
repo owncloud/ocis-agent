@@ -169,7 +169,7 @@ func TestThePremadeSkillsValidateAgainstTheToolRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := Premade(reg.Names())
+	r, err := Premade(reg.ModelNames())
 	if err != nil {
 		t.Fatal(err)
 	}

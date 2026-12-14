@@ -17,6 +17,43 @@ const (
 	schemaMove  = `{"type":"object","properties":{"from":{"type":"string","description":"Absolute path of the existing item"},"to":{"type":"string","description":"Absolute path of the new location; it must not exist"}},"required":["from","to"],"additionalProperties":false}`
 )
 
+// Ops of the item record a single-request tool keeps of its call (one
+// record, id "1"); files.reorganize items use mkdir, move and trash.
+const (
+	OpWriteNew     = "write_new"
+	OpCreateFolder = "create_folder"
+	OpCopy         = "copy"
+	OpMove         = "move"
+	OpOverwrite    = "overwrite"
+	OpDelete       = "delete"
+)
+
+// singleID is the item id of a single-request tool's record.
+const singleID = "1"
+
+// withRecord returns res with rec (id singleID) as its one item record.
+func withRecord(res Result, rec ItemRecord) Result {
+	rec.ID = singleID
+	res.Items = []ItemRecord{rec}
+	return res
+}
+
+// unknownRecord is the result of a call whose request got no definite
+// answer: its record says unknown, so an undo only takes the safe inverses.
+func unknownRecord(rec ItemRecord) Result {
+	rec.Status, rec.Reason = ItemUnknown, reasonItemUncertain
+	return withRecord(Result{}, rec)
+}
+
+// failedOrUnknown returns the result of a failed request: nothing for a
+// definite refusal, else rec as unknown.
+func failedOrUnknown(err error, rec ItemRecord) Result {
+	if isDefinite(err) {
+		return Result{}
+	}
+	return unknownRecord(rec)
+}
+
 // writable refuses the space root and everything under /.ocis-agent/ (any
 // case): only the memory tools may touch the agent's own folder.
 func writable(p string) error {
@@ -140,22 +177,27 @@ func (t createFolder) Execute(ctx context.Context, env Env, raw json.RawMessage,
 	if err != nil {
 		return Result{}, err
 	}
+	rec := ItemRecord{Op: OpCreateFolder, Path: p}
 	switch err := env.Files.Mkcol(ctx, env.Creds, env.DriveID, p); {
 	case err == nil:
-		return Result{Summary: "created the folder"}, nil
+		rec.Status = ItemDone
+		return withRecord(Result{Summary: "created the folder"}, rec), nil
 	case errors.Is(err, ocisclient.ErrExists):
 		e, ok, serr := statMaybe(ctx, env, p)
 		if serr != nil {
 			return Result{}, serr
 		}
 		if ok && e.Dir {
-			return Result{Summary: "the folder already exists"}, nil
+			// not the call's folder: an undo never trashes it
+			rec.Status, rec.Reason = ItemSkipped, reasonItemFolderExists
+			return withRecord(Result{Summary: "the folder already exists"}, rec), nil
 		}
 		return Result{}, refuse("%s already exists and is not a folder", p)
 	case errors.Is(err, ocisclient.ErrNotFound):
 		return Result{}, refuse("the parent folder of %s does not exist", p)
 	default:
-		return Result{}, mapErr(err, p)
+		err = mapErr(err, p)
+		return failedOrUnknown(err, rec), err
 	}
 }
 
@@ -171,7 +213,9 @@ func (t createFolder) Reconcile(ctx context.Context, env Env, raw json.RawMessag
 	case !ok:
 		return Reconciled{State: ReconRetry}, nil
 	case e.Dir:
-		return Reconciled{State: ReconDone, Result: Result{Summary: "the folder already exists"}}, nil
+		// found, not seen being made: it may be the user's
+		rec := ItemRecord{Op: OpCreateFolder, Path: p, Status: ItemDone, Observed: true, ETagAfter: e.ETag}
+		return Reconciled{State: ReconDone, Result: withRecord(Result{Summary: "the folder already exists"}, rec)}, nil
 	}
 	return Reconciled{State: ReconFailed, Reason: "a file exists at the target"}, nil
 }
@@ -225,13 +269,17 @@ func (t writeNew) Execute(ctx context.Context, env Env, raw json.RawMessage, _ E
 	} else if ok {
 		return Result{}, refuse("%s already exists", a.Path)
 	}
-	if _, err := env.Files.Put(ctx, env.Creds, env.DriveID, a.Path, []byte(a.Content), ""); err != nil {
+	rec := ItemRecord{Op: OpWriteNew, Path: a.Path}
+	etag, err := env.Files.Put(ctx, env.Creds, env.DriveID, a.Path, []byte(a.Content), "")
+	if err != nil {
 		if errors.Is(err, ocisclient.ErrNotFound) {
 			return Result{}, refuse("the parent folder of %s does not exist", a.Path)
 		}
-		return Result{}, mapErr(err, a.Path)
+		err = mapErr(err, a.Path)
+		return failedOrUnknown(err, rec), err
 	}
-	return Result{Summary: fmt.Sprintf("created the file (%d bytes)", len(a.Content))}, nil
+	rec.Status, rec.ETagAfter = ItemDone, etag
+	return withRecord(Result{Summary: fmt.Sprintf("created the file (%d bytes)", len(a.Content))}, rec), nil
 }
 
 func (t writeNew) Reconcile(ctx context.Context, env Env, raw json.RawMessage, _ ExecInfo) (Reconciled, error) {
@@ -256,7 +304,8 @@ func (t writeNew) Reconcile(ctx context.Context, env Env, raw json.RawMessage, _
 		return Reconciled{}, mapErr(err, a.Path)
 	}
 	if sha256Hex(data) == sha256Hex([]byte(a.Content)) {
-		return Reconciled{State: ReconDone, Result: Result{Summary: fmt.Sprintf("created the file (%d bytes)", len(a.Content))}}, nil
+		rec := ItemRecord{Op: OpWriteNew, Path: a.Path, Status: ItemDone, Observed: true, ETagAfter: e.ETag}
+		return Reconciled{State: ReconDone, Result: withRecord(Result{Summary: fmt.Sprintf("created the file (%d bytes)", len(a.Content))}, rec)}, nil
 	}
 	return Reconciled{State: ReconFailed, Reason: "a different file exists at the target"}, nil
 }
@@ -338,16 +387,27 @@ func (t moveCopy) Execute(ctx context.Context, env Env, raw json.RawMessage, _ E
 	if t.verb == "copy" {
 		op = env.Files.Copy
 	}
+	rec := ItemRecord{Op: OpMove, From: a.From, To: a.To}
+	if t.verb == "copy" {
+		rec.Op = OpCopy
+	}
 	// oCIS enforces Overwrite: F, so an existing destination is never replaced
 	switch err := op(ctx, env.Creds, env.DriveID, a.From, a.To); {
 	case err == nil:
-		return Result{Summary: t.done}, nil
+		rec.Status = ItemDone
+		// MOVE keeps the item's ETag, COPY makes a new one: an undo binds
+		// to it (best effort: without it the undo cannot check the item)
+		if e, ok, serr := statMaybe(ctx, env, a.To); serr == nil && ok {
+			rec.ETagAfter = e.ETag
+		}
+		return withRecord(Result{Summary: t.done}, rec), nil
 	case errors.Is(err, ocisclient.ErrExists):
 		return Result{}, refuse("%s already exists", a.To)
 	case errors.Is(err, ocisclient.ErrNotFound):
 		return Result{}, refuse("the source or the destination folder does not exist")
 	default:
-		return Result{}, mapErr(err, "the source or the destination")
+		err = mapErr(err, "the source or the destination")
+		return failedOrUnknown(err, rec), err
 	}
 }
 
@@ -364,7 +424,13 @@ func (t moveCopy) Reconcile(ctx context.Context, env Env, raw json.RawMessage, _
 	if err != nil {
 		return Reconciled{}, err
 	}
-	done := Reconciled{State: ReconDone, Result: Result{Summary: t.done}}
+	op := OpMove
+	if t.verb == "copy" {
+		op = OpCopy
+	}
+	// found, not seen being made: observed
+	done := Reconciled{State: ReconDone, Result: withRecord(Result{Summary: t.done},
+		ItemRecord{Op: op, From: a.From, To: a.To, Status: ItemDone, Observed: true, ETagAfter: dst.ETag})}
 	if t.verb == "move" {
 		switch {
 		case !srcOK && dstOK:

@@ -54,7 +54,7 @@ func (s *Server) conversationViewOf(c store.Conversation) conversationView {
 
 // messageJobViewOf is the view of the job answering a user message.
 func messageJobViewOf(id string, js store.JobStatus) *messageJobView {
-	v := &messageJobView{ID: id, State: string(js.State), Error: capText(js.Error, maxReasonView), Skill: js.Skill, SkillExplicit: js.Choice}
+	v := &messageJobView{ID: id, State: string(js.State), Error: capText(js.Error, maxReasonView), Skill: js.Skill, SkillExplicit: js.Choice, Effects: js.Effects}
 	v.Partial, v.PartialState = partialView(js.State, js.JobPartial)
 	return v
 }

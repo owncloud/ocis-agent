@@ -123,7 +123,7 @@ func TestAJobWithoutASkillGetsEveryToolAndTheSkillList(t *testing.T) {
 	f.postChat(f.newConversation(), "hi")
 	f.runOnce()
 	req := p.Requests()[0]
-	want := append(f.reg.Names(), store.SkillsUseTool)
+	want := append(f.reg.ModelNames(), store.SkillsUseTool)
 	slices.Sort(want)
 	if got := specNames(req); !slices.Equal(got, want) {
 		t.Errorf("tools = %v", got)

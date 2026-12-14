@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import Thread from './Thread.vue'
-import { answer, messageOf, userMessage } from '../../test/chat'
+import { answer, jobOfMessage, messageOf, userMessage } from '../../test/chat'
 import type { Message, MessageJob } from '../../api/types'
 import type { PartialAnswer } from '../../stores/chat'
 
@@ -249,6 +249,54 @@ describe('Thread', () => {
     await w.setProps({ messages: [userMessage('m1', running())], partials: writing('a'.repeat(90)) })
     await nextTick()
     expect(el.scrollTop).toBe(10)
+    w.unmount()
+  })
+})
+
+describe('Thread follow-up on file changes', () => {
+  const reply = (id: string, jobId: string, content = 'done') => messageOf(id, { role: 'assistant', content, job_id: jobId })
+  const lines = (w: ReturnType<typeof mountThread>) => w.findAll('.agent-msg-effects')
+
+  it('offers to undo the changes of an ended job under its answer, once, outside the announcements', () => {
+    const w = mountThread([
+      userMessage('m1', jobOfMessage('j1', 'succeeded', { effects: 3 })),
+      reply('m2', 'j1'),
+      userMessage('m3', jobOfMessage('j3', 'succeeded', { effects: 1 })),
+      reply('m4', 'j3')
+    ])
+    const ls = lines(w)
+    expect(ls.map((l) => l.text())).toEqual([
+      'This task made 3 changes to your files. Review or undo…',
+      'This task made 1 change to your files. Review or undo…'
+    ])
+    expect(ls[0].attributes('aria-live')).toBe('off')
+    const link = ls[0].find('a')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-tasks-job', params: { id: 'j1' } })
+    // right after the answer of its job
+    const order = w.findAll('.agent-msg-content, .agent-msg-effects').map((e) => e.text())
+    expect(order[1]).toBe('done')
+    expect(order[2]).toContain('3 changes')
+    w.unmount()
+  })
+
+  it('puts the line under the reply state of a job that ended without an answer', () => {
+    const w = mountThread([userMessage('m1', jobOfMessage('j1', 'failed', { effects: 2, error: 'The agent stopped because of an internal error.' }))])
+    const children = [...w.find('.agent-thread').element.children]
+    expect(children[children.length - 1].classList.contains('agent-msg-effects')).toBe(true)
+    expect(children[children.length - 2].classList.contains('agent-msg-reply')).toBe(true)
+    w.unmount()
+  })
+
+  it('says nothing for a live job, a job without changes or an older server', () => {
+    const w = mountThread([
+      userMessage('m1', jobOfMessage('j1', 'running', { effects: 2 })),
+      userMessage('m2', jobOfMessage('j2', 'waiting_approval', { effects: 1 })),
+      userMessage('m3', jobOfMessage('j3', 'succeeded', { effects: 0 })),
+      reply('m4', 'j3'),
+      userMessage('m5', jobOfMessage('j5', 'succeeded')),
+      reply('m6', 'j5')
+    ])
+    expect(lines(w)).toHaveLength(0)
     w.unmount()
   })
 })

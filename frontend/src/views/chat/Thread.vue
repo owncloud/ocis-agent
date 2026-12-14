@@ -28,6 +28,12 @@
           :announce="announced(m)"
           @settled="emit('approvals-settled')"
         />
+        <p v-if="effectsAfter.has(m.id)" class="agent-msg-effects" aria-live="off">
+          <span v-text="effectsText(effectsAfter.get(m.id)!.n)" />{{ ' ' }}<router-link
+            :to="{ name: `${APPID}-tasks-job`, params: { id: effectsAfter.get(m.id)!.job } }"
+            v-text="$gettext('Review or undo…')"
+          />
+        </p>
       </template>
     </div>
     <EmptyState
@@ -47,13 +53,17 @@ import EmptyState from '../../components/state/EmptyState.vue'
 import PartialBubble from './PartialBubble.vue'
 import ReplyState from './ReplyState.vue'
 import { replyForQuestion, replyForSystem } from './replyState'
-import type { Message } from '../../api/types'
+import { APPID } from '../../appid'
+import { tokenCount } from '../tasks/labels'
+import type { JobState, Message } from '../../api/types'
 import type { AgentNotice, JobApprovals, PartialAnswer } from '../../stores/chat'
 
 // Thread shows the messages oldest first in a scroll area. Older messages
 // added above keep the reading position; new ones below are followed only
 // when the reader is at the bottom, and so is a growing partial answer
-// (shown under its question while its job runs).
+// (shown under its question while its job runs). Under the last message
+// of an ended job that changed files, a quiet line links to its task, where
+// the changes can be undone.
 const props = defineProps<{
   messages: Message[] // chronological
   notices: Record<string, AgentNotice>
@@ -65,7 +75,7 @@ const props = defineProps<{
   loaded: boolean
 }>()
 const emit = defineEmits<{ 'load-older': []; 'approvals-settled': [] }>()
-useGettext()
+const { $gettext, $ngettext, interpolate } = useGettext()
 
 // the jobs that have a reply (any message that is not a question) and the job
 // states by id, once per change of the messages
@@ -77,6 +87,31 @@ const stateByJob = computed(() => {
   for (const m of props.messages) if (m.role === 'user' && m.job) out.set(m.job.id, m.job.state)
   return out
 })
+// effectsAfter maps the last message of each ended job with file changes
+// (its answer, else its question with the reply state) to the job and the
+// number of its changes.
+const ENDED: readonly string[] = [
+  'succeeded' satisfies JobState,
+  'failed' satisfies JobState,
+  'cancelled' satisfies JobState
+]
+const effectsAfter = computed(() => {
+  const jobs = new Map<string, { n: number; last: string }>()
+  for (const m of props.messages) {
+    if (m.role === 'user' && m.job && ENDED.includes(m.job.state)) {
+      const n = tokenCount(m.job.effects)
+      if (n > 0) jobs.set(m.job.id, { n, last: m.id })
+    } else if (m.role !== 'user' && m.job_id && jobs.has(m.job_id)) {
+      jobs.get(m.job_id)!.last = m.id
+    }
+  }
+  const out = new Map<string, { job: string; n: number }>()
+  for (const [job, { n, last }] of jobs) out.set(last, { job, n })
+  return out
+})
+const effectsText = (n: number) =>
+  interpolate($ngettext('This task made %{n} change to your files.', 'This task made %{n} changes to your files.', n), { n }, true)
+
 const questionReply = (m: Message) =>
   m.role === 'user' ? replyForQuestion(m, replied.value, Boolean(props.partials[m.id])) : null
 

@@ -32,6 +32,19 @@ const (
 	// partialColumns read the job's store.JobPartial from job_partials (by
 	// primary key; zero values without a row) in a query over jobs
 	// (partialDest scans them).
+	// effectsColumn counts the changes of the job's approvals that executed
+	// or have an unknown outcome, files.undo left out
+	// (store.JobStatus.Effects; served by the approvals_job index): a call
+	// with item records counts its done and unknown items, any other one 1
+	effectsColumn = `COALESCE((SELECT SUM(CASE
+			WHEN json_valid(a.result) AND json_type(a.result, '$.result.items') = 'array'
+				AND json_array_length(a.result, '$.result.items') > 0
+			THEN (SELECT COUNT(*) FROM json_each(a.result, '$.result.items') i
+				WHERE json_extract(i.value, '$.status') IN ('done', 'unknown'))
+			ELSE 1 END)
+		FROM approvals a WHERE a.job_id = jobs.id AND a.user_id = jobs.user_id
+		AND a.state IN ('executed', 'unknown') AND a.tool != 'files.undo'), 0)`
+
 	partialColumns = `COALESCE((SELECT p.text FROM job_partials p WHERE p.job_id = jobs.id), ''),
 		COALESCE((SELECT p.state FROM job_partials p WHERE p.job_id = jobs.id), ''),
 		COALESCE((SELECT p.at FROM job_partials p WHERE p.job_id = jobs.id), 0)`
@@ -155,8 +168,8 @@ func (t *tx) GetJobStatus(userID, jobID string) (store.JobStatus, error) {
 	var state string
 	var created, updated int64
 	pdest, pset := partialDest(&js.JobPartial)
-	err := t.q.QueryRowContext(t.ctx, `SELECT state, error, jobs.created_at, updated_at, `+skillName+`, c.skill, `+partialColumns+jobFrom+` WHERE jobs.id = ? AND jobs.user_id = ?`, jobID, userID).
-		Scan(append([]any{&state, &js.Error, &created, &updated, &js.Skill, &js.Choice}, pdest...)...)
+	err := t.q.QueryRowContext(t.ctx, `SELECT state, error, jobs.created_at, updated_at, `+skillName+`, c.skill, `+effectsColumn+`, `+partialColumns+jobFrom+` WHERE jobs.id = ? AND jobs.user_id = ?`, jobID, userID).
+		Scan(append([]any{&state, &js.Error, &created, &updated, &js.Skill, &js.Choice, &js.Effects}, pdest...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.JobStatus{}, store.ErrNotFound
 	}
@@ -166,6 +179,28 @@ func (t *tx) GetJobStatus(userID, jobID string) (store.JobStatus, error) {
 	pset()
 	js.State, js.CreatedAt, js.UpdatedAt = store.JobState(state), fromMS(created), fromMS(updated)
 	return js, nil
+}
+
+// ListUndoJobs implements store.Tx.
+func (t *tx) ListUndoJobs(userID, jobID string) ([]store.UndoJob, error) {
+	rows, err := t.q.QueryContext(t.ctx, `SELECT id, state, created_at FROM jobs
+		WHERE user_id = ? AND trigger_kind = ? AND trigger_ref = ? ORDER BY created_at DESC, id DESC`, userID, store.TriggerUndo, jobID)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: undo jobs: %w", err)
+	}
+	defer rows.Close()
+	var out []store.UndoJob
+	for rows.Next() {
+		var u store.UndoJob
+		var state string
+		var created int64
+		if err := rows.Scan(&u.ID, &state, &created); err != nil {
+			return nil, err
+		}
+		u.State, u.CreatedAt = store.JobState(state), fromMS(created)
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 // JobStatuses implements store.Tx.
@@ -182,7 +217,7 @@ func (t *tx) JobStatuses(userID string, ids []string) (map[string]store.JobStatu
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := t.q.QueryContext(t.ctx, `SELECT jobs.id, state, error, jobs.created_at, updated_at, `+skillName+`, c.skill, `+partialColumns+jobFrom+`
+	rows, err := t.q.QueryContext(t.ctx, `SELECT jobs.id, state, error, jobs.created_at, updated_at, `+skillName+`, c.skill, `+effectsColumn+`, `+partialColumns+jobFrom+`
 		WHERE jobs.user_id = ? AND jobs.id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: job statuses: %w", err)
@@ -193,7 +228,7 @@ func (t *tx) JobStatuses(userID string, ids []string) (map[string]store.JobStatu
 		var id, state string
 		var created, updated int64
 		pdest, pset := partialDest(&js.JobPartial)
-		if err := rows.Scan(append([]any{&id, &state, &js.Error, &created, &updated, &js.Skill, &js.Choice}, pdest...)...); err != nil {
+		if err := rows.Scan(append([]any{&id, &state, &js.Error, &created, &updated, &js.Skill, &js.Choice, &js.Effects}, pdest...)...); err != nil {
 			return nil, err
 		}
 		pset()

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -172,8 +173,8 @@ func TestOutcomeViewCarriesTheItemRecords(t *testing.T) {
 	if err := json.Unmarshal(raw, &items); err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 2 || items[0] != (store.OutcomeItem{ID: "2", Op: "move", From: "/D/a.txt", To: "/D/New/a.txt", ETagBefore: `"e2"`, ETagAfter: `"e2"`, Status: "done"}) ||
-		items[1] != (store.OutcomeItem{ID: "3", Op: "trash", Path: "/D/c.txt", ETagBefore: `"e3"`, Status: "unknown", Reason: "r"}) {
+	if len(items) != 2 || !reflect.DeepEqual(items[0], store.OutcomeItem{ID: "2", Op: "move", From: "/D/a.txt", To: "/D/New/a.txt", ETagBefore: `"e2"`, ETagAfter: `"e2"`, Status: "done"}) ||
+		!reflect.DeepEqual(items[1], store.OutcomeItem{ID: "3", Op: "trash", Path: "/D/c.txt", ETagBefore: `"e3"`, Status: "unknown", Reason: "r"}) {
 		t.Fatalf("items = %+v", items)
 	}
 	if out["state"] != "unknown" || m["needs_verification"] != true {

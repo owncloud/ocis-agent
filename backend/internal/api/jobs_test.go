@@ -345,7 +345,7 @@ func TestJobDetailWithStepsAndAnswer(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	m := decode(t, rec)
-	wantKeys(t, m, append(jobKeys, "steps", "answer")...)
+	wantKeys(t, m, append(jobKeys, "steps", "answer", "undo")...)
 	if m["answer"] != "Here is the summary." || m["state"] != "succeeded" || m["steps_count"] != float64(2) {
 		t.Errorf("detail = %v", m)
 	}

@@ -106,6 +106,10 @@ type Tx interface {
 	// before at (a job's creation: the runner fixes a job's binding with it,
 	// so a later choice never changes a job already queued or running).
 	SkillChoiceAsOf(userID, conversationID string, at time.Time) (skill string, ok bool, err error)
+	// ListUndoJobs returns the user's undo jobs (TriggerUndo) of the job
+	// jobID (their TriggerRef), newest first, without their checkpoints.
+	// Another user's jobs never count.
+	ListUndoJobs(userID, jobID string) ([]UndoJob, error)
 	// GetJob returns the user's job, or ErrNotFound.
 	GetJob(userID, jobID string) (Job, error)
 	// GetJobStatus returns the user's job's state and creation and update

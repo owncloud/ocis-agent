@@ -15,6 +15,7 @@ const (
 	KindConversationDeleted  = "conversation_deleted"
 	KindJobCancelled         = "job_cancelled"
 	KindJobFinished          = "job_finished"
+	KindJobUndoRequested     = "job_undo_requested"
 	KindMemoryChanged        = "memory_changed"
 	KindMemoryEdited         = "memory_edited"
 	KindPolicyChanged        = "policy_changed"
@@ -38,7 +39,7 @@ const (
 var kinds = map[string]bool{
 	KindActionExecuted: true, KindAgentDormant: true, KindAgentPaused: true, KindAgentResumed: true,
 	KindApprovalAcknowledged: true, KindApprovalDecided: true, KindApprovalExpired: true, KindApprovalRequested: true, KindChatMessage: true,
-	KindConversationDeleted: true, KindJobCancelled: true, KindJobFinished: true, KindMemoryChanged: true,
+	KindConversationDeleted: true, KindJobCancelled: true, KindJobFinished: true, KindJobUndoRequested: true, KindMemoryChanged: true,
 	KindMemoryEdited: true, KindPolicyChanged: true, KindPolicyDenied: true, KindProactiveSkipped: true, KindProactiveStarted: true, KindSkillUsed: true, KindTampered: true,
 	KindTokenAnomaly: true, KindTokenCreated: true, KindTokenDeleted: true, KindTokenExpired: true,
 	KindTokenInvalid: true, KindTokenLabelClosed: true, KindTokenRenewed: true, KindTokenRevokedAll: true,

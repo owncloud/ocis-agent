@@ -89,6 +89,10 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
 
   const cancelling = ref(false)
   const actionError = ref<string | null>(null)
+  // undoing: an undo request is being confirmed or sent; undoStarted: the
+  // undo job the last request of the open job started (shown with a link)
+  const undoing = ref(false)
+  const undoStarted = shallowRef<{ of: string; job: Job } | null>(null)
 
   let bound: SessionHandle | null = null
   let listGen = 0 // grows on reset and filter change: older list answers are dropped
@@ -231,6 +235,7 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     resultsRetryAt = 0
     resultsBackoff = RESULTS_RETRY_MS
     actionError.value = null
+    undoStarted.value = null
   }
 
   const loadApprovals = async (s: SessionHandle, g: number, jobId: string) => {
@@ -425,6 +430,59 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     }
   }
 
+  // --- undo
+
+  // undo asks for an undo of an ended job's file changes after the user
+  // confirmed it: the server queues an undo job, which proposes the undo
+  // for approval. A refusal is a fixed text, and the job is read again (its
+  // undo state may have changed). Resolves true when an undo was queued.
+  const undo = async (id: string): Promise<boolean> => {
+    const s = session()
+    if (!s || undoing.value) return false
+    undoing.value = true
+    actionError.value = null
+    undoStarted.value = null
+    try {
+      const ok = await s.platform.confirm({
+        title: s.gettext('Undo the changes of this task?'),
+        message: s.gettext(
+          'The agent prepares an undo of the file changes this task made and asks for your approval before it changes anything. Changes it cannot undo safely are listed and left as they are.'
+        ),
+        confirmText: s.gettext('Undo changes')
+      })
+      if (!ok || bound !== s) return false
+      let j: unknown
+      try {
+        j = await s.client.undoJob(id, s.signal)
+        if (bound !== s) return false
+      } catch (e) {
+        if (bound !== s || isAbortError(e)) return false
+        if (e instanceof ApiError && e.status === 404) {
+          actionError.value = s.gettext('This task no longer exists.')
+          dropJob(id)
+          if (detailId.value === id) {
+            detail.value = null
+            detailApprovals.value = null
+            detailMissing.value = true
+          }
+          return false
+        }
+        const text = describe(s, e)
+        actionError.value =
+          e instanceof ApiError && e.code === 'rate_limited' && e.retryAfter !== undefined
+            ? text + ' ' + s.gettext('Try again in %{seconds} seconds.').replace('%{seconds}', String(e.retryAfter))
+            : text
+        if (e instanceof ApiError && e.status === 409 && detailId.value === id) await detailRefresh()
+        return false
+      }
+      if (isJob(j) && detailId.value === id) undoStarted.value = { of: id, job: j }
+      await Promise.all([detailId.value === id ? detailRefresh() : undefined, listed ? listRefresh() : undefined])
+      return true
+    } finally {
+      if (bound === s) undoing.value = false
+    }
+  }
+
   // --- live updates
 
   const isRunningChat = (j: Job | null) =>
@@ -493,6 +551,7 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     clearDetail()
     detailId.value = null
     cancelling.value = false
+    undoing.value = false
     bound = agent.session()
   }
 
@@ -515,6 +574,8 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     detailResultsCapped,
     cancelling,
     actionError,
+    undoing,
+    undoStarted,
     attach,
     syncSession,
     refresh,
@@ -524,6 +585,7 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     closeJob,
     refreshDetail,
     cancel,
+    undo,
     reset
   }
 })

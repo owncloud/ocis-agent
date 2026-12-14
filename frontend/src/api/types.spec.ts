@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import type { Approval, ApprovalState, JobState, PauseReason, Risk, Status, TokenStatus } from './types'
+import type {
+  Approval,
+  ApprovalState,
+  ChangeOp,
+  ItemOp,
+  JobState,
+  PauseReason,
+  Risk,
+  Status,
+  TokenStatus,
+  TriggerKind,
+  UndoReason
+} from './types'
 
 // These checks run in `pnpm check:types` (vue-tsc): an enumeration field
 // still accepts a value the client does not know, its known members stay
@@ -31,6 +43,24 @@ describe('api types: open enumerations', () => {
       'credential_revokd' satisfies PauseReason,
       // @ts-expect-error a typo is not a TokenStatus
       'revokd' satisfies TokenStatus
+    ]
+    expect(labels).toHaveLength(9)
+  })
+
+  it('knows the undo trigger, ops and reasons', () => {
+    const labels = [
+      'undo' satisfies TriggerKind,
+      'restore' satisfies ItemOp,
+      'restore_version' satisfies ItemOp,
+      'write_new' satisfies ChangeOp,
+      'made_before_undo' satisfies UndoReason,
+      'undo_in_progress' satisfies UndoReason,
+      // @ts-expect-error a typo is not a TriggerKind
+      'undoo' satisfies TriggerKind,
+      // @ts-expect-error a typo is not an ItemOp
+      'restore_versions' satisfies ItemOp,
+      // @ts-expect-error a typo is not an UndoReason
+      'nothing_to_undoo' satisfies UndoReason
     ]
     expect(labels).toHaveLength(9)
   })

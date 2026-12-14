@@ -226,6 +226,18 @@ func IsMultiRequest(t Tool) bool {
 	return ok && m.MultiRequest()
 }
 
+// Internal is implemented by a tool the server calls itself and never
+// offers to the model (files.undo): Registry.Specs leaves it out.
+type Internal interface {
+	Internal() bool
+}
+
+// IsInternal reports whether t is never offered to the model.
+func IsInternal(t Tool) bool {
+	i, ok := t.(Internal)
+	return ok && i.Internal()
+}
+
 // Reconciler is implemented by every tool with side effects: after a crash
 // between transaction A and B it decides whether the call already happened.
 type Reconciler interface {

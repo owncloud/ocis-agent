@@ -103,6 +103,9 @@ func (r *Runner) Run(ctx context.Context, claim store.Claim) error {
 	if claim.Job.Runs > r.cfg.MaxRuns {
 		return r.fail(ctx, claim, ReasonRunsLimit)
 	}
+	if claim.Job.TriggerKind == store.TriggerUndo {
+		return r.runUndo(ctx, claim)
+	}
 	if _, _, stop, err := r.precheck(ctx, claim, atClaim); stop || err != nil {
 		return err
 	}

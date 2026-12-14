@@ -1,4 +1,4 @@
-import type { Job, JobState, TriggerKind } from '../../api/types'
+import type { Job, JobDetail, JobState, JobUndo, TriggerKind, UndoReason } from '../../api/types'
 
 type Gettext = (msgid: string) => string
 
@@ -74,6 +74,8 @@ export const triggerLabel = (kind: string, t: Gettext): string | null => {
       return t('File change')
     case 'manual' satisfies TriggerKind:
       return t('Review on request')
+    case 'undo' satisfies TriggerKind:
+      return t('Undo')
   }
   return null
 }
@@ -90,6 +92,49 @@ export const isProactiveTrigger = (kind: string): boolean =>
 // null for any other job.
 export const conversationOf = (job: Pick<Job, 'trigger_kind' | 'trigger_ref'>): string | null =>
   job.trigger_kind === ('chat' satisfies TriggerKind) && typeof job.trigger_ref === 'string' && job.trigger_ref !== '' ? job.trigger_ref : null
+
+// undoneJobOf is the id of the job an undo job undoes, or null for any
+// other job.
+export const undoneJobOf = (job: Pick<Job, 'trigger_kind' | 'trigger_ref'>): string | null =>
+  job.trigger_kind === ('undo' satisfies TriggerKind) && typeof job.trigger_ref === 'string' && job.trigger_ref !== '' ? job.trigger_ref : null
+
+// undoOf is the well-formed undo state of a job's detail, or null (an older
+// server sends none: no undo is offered).
+export const undoOf = (d: Pick<JobDetail, 'undo'> | null | undefined): JobUndo | null => {
+  const u = d?.undo as unknown
+  if (typeof u !== 'object' || u === null) return null
+  const x = u as Record<string, unknown>
+  if (typeof x.can_undo !== 'boolean') return null
+  const j = x.job as Record<string, unknown> | null | undefined
+  return {
+    effects: tokenCount(x.effects),
+    can_undo: x.can_undo,
+    reason: typeof x.reason === 'string' ? x.reason : '',
+    job:
+      typeof j === 'object' && j !== null && typeof j.id === 'string' && j.id !== ''
+        ? { id: j.id, state: typeof j.state === 'string' ? j.state : '' }
+        : null
+  }
+}
+
+// undoHint says why a job's changes cannot be undone now, or null when
+// there is nothing to say (no changes, an undo job, or they can be undone).
+// An unknown reason counts as nothing left to undo.
+export const undoHint = (u: JobUndo, t: Gettext): string | null => {
+  if (u.can_undo || u.effects === 0) return null
+  switch (u.reason) {
+    case 'undo_job' satisfies UndoReason:
+    case 'no_changes' satisfies UndoReason:
+      return null
+    case 'not_ended' satisfies UndoReason:
+      return t('The changes can be undone once the task has ended.')
+    case 'undo_in_progress' satisfies UndoReason:
+      return t('An undo of these changes is in progress.')
+    case 'made_before_undo' satisfies UndoReason:
+      return t("These changes can't be undone (made before undo existed).")
+  }
+  return t('Nothing left to undo.')
+}
 
 // tokenCount is a token count from the API, or 0 when it is not one.
 export const tokenCount = (n: unknown): number => (typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 0)

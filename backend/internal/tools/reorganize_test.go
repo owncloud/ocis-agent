@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -243,6 +244,8 @@ func TestReorganizeExecutesTheItemsInOrderAndRecordsEach(t *testing.T) {
 	f := tidyFixture(t)
 	invETag, _ := f.fake.ETag(testDrive, "/Downloads/inv-0425.pdf")
 	exeETag, _ := f.fake.ETag(testDrive, "/Downloads/setup.exe")
+	exeID, _ := f.fake.FileID(testDrive, "/Downloads/setup.exe")
+	exeKey, _ := ocisclient.TrashKey(exeID)
 	canon, info, _ := prepareReorg(t, f, tidyArgs)
 	f.fake.ResetRequests()
 	res, err := NewReorganize().Execute(bg, f.env, canon, info)
@@ -266,7 +269,8 @@ func TestReorganizeExecutesTheItemsInOrderAndRecordsEach(t *testing.T) {
 	if r[0].Op != "mkdir" || r[0].Path != "/Downloads/Invoices" || r[0].ETagAfter == "" || r[0].ETagBefore != "" ||
 		r[1].Op != "move" || r[1].From != "/Downloads/inv-0425.pdf" || r[1].To != "/Downloads/Invoices/inv-0425.pdf" ||
 		r[1].ETagBefore != invETag || r[1].ETagAfter != invETag ||
-		r[2].Op != "trash" || r[2].Path != "/Downloads/setup.exe" || r[2].ETagBefore != exeETag || r[2].ETagAfter != "" {
+		r[2].Op != "trash" || r[2].Path != "/Downloads/setup.exe" || r[2].ETagBefore != exeETag || r[2].ETagAfter != "" ||
+		r[2].FileID != exeID || r[2].TrashKey != exeKey || exeKey == "" {
 		t.Fatalf("records = %+v", r)
 	}
 	if strings.Contains(res.Summary, "Downloads") || !strings.Contains(res.Summary, "3 of 3") {
@@ -1399,7 +1403,8 @@ func TestEveryItemReasonIsClassified(t *testing.T) {
 		reasonItemMkdirTaken, reasonItemUnknownMove, reasonItemNotDir, reasonItemRefused, reasonItemFolderExists,
 		reasonItemAtDestination, reasonItemNotChecked, reasonItemPathChanged, reasonItemRetryStopped, reasonItemStopped,
 		reasonItemUncheckable, reasonItemAfterCheck, reasonItemContradicted, reasonItemMoveAmbiguous, reasonItemTrashReplaced,
-		reasonItemJobEnded} {
+		reasonItemJobEnded, reasonItemNotEmpty, reasonItemNotInTrash, reasonItemNoVersion, reasonItemNotAFolder,
+		reasonItemRestoreTaken} {
 		for _, st := range []string{ItemSkipped, ItemUnknown, ItemFailed} {
 			if got := notChecked(ItemRecord{Status: st, Reason: r}); got != notLooked[r] {
 				t.Errorf("notChecked(%s, %q) = %v", st, r, got)
@@ -1444,7 +1449,7 @@ func TestMergeItemsIsIdempotent(t *testing.T) {
 	if once[0].Reason != reasonItemContradicted {
 		t.Fatalf("first merge = %+v", once[0])
 	}
-	if twice := MergeItems(own, once); !slices.Equal(twice, once) {
+	if twice := MergeItems(own, once); !reflect.DeepEqual(twice, once) {
 		t.Fatalf("merged twice:\n%+v\nonce:\n%+v", twice, once)
 	}
 }
@@ -1610,7 +1615,7 @@ func TestMergeItemsKeepsOwnRecordsBeyondTheFoundOnes(t *testing.T) {
 	if statuses(got) != "1=done 2=done 3=skipped" || got[0].Observed || got[2].Reason != reasonItemChanged {
 		t.Fatalf("merged = %+v", got)
 	}
-	if again := MergeItems(own, got); !slices.Equal(again, got) {
+	if again := MergeItems(own, got); !reflect.DeepEqual(again, got) {
 		t.Fatalf("merged twice = %+v", again)
 	}
 }

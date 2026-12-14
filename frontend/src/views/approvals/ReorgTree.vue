@@ -146,6 +146,8 @@ const rowClass = (n: TreeNode) => [
     'agent-tree-row--trash': n.op === ('trash' satisfies ItemOp),
     'agent-tree-row--moved': n.op === ('move' satisfies ItemOp) && props.side === 'after',
     'agent-tree-row--moving': n.op === ('move' satisfies ItemOp) && props.side === 'before',
+    'agent-tree-row--restored': n.op === ('restore' satisfies ItemOp),
+    'agent-tree-row--version': n.op === ('restore_version' satisfies ItemOp) && props.side === 'after',
     'agent-tree-row--off':
       n.item !== undefined &&
       (props.selection !== null ? !props.selection.has(n.item) : props.approved ? !props.approved.has(n.item) : false)
@@ -167,6 +169,12 @@ const tagOf = (n: TreeNode): { text: string; tone: string } | null => {
       return props.side === 'after'
         ? { text: $gettext('Moved here'), tone: 'success' }
         : { text: $gettext('Moves away'), tone: 'neutral' }
+    case 'restore' satisfies ItemOp:
+      return { text: $gettext('Restored from the trash'), tone: 'success' }
+    case 'restore_version' satisfies ItemOp:
+      return props.side === 'after'
+        ? { text: $gettext('Earlier version restored'), tone: 'info' }
+        : { text: $gettext('Replaced by an earlier version'), tone: 'neutral' }
   }
   return null
 }
