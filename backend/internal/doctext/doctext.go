@@ -74,6 +74,12 @@ type Doc struct {
 	Truncated bool
 	// NoTextLayer reports a PDF with little or no text (probably scanned).
 	NoTextLayer bool
+	// Pages is the number of pages of a PDF that were found (at most the
+	// page cap); 0 for other formats.
+	Pages int
+	// PagesMore reports that the PDF has more pages than were found (the
+	// page walk stopped at a cap).
+	PagesMore bool
 }
 
 // limits are the caps of one extraction.
@@ -127,6 +133,8 @@ type run struct {
 	unzipped int64
 	decoded  int64
 	noText   bool
+	pages    int    // PDF pages found
+	more     bool   // the page walk stopped early
 	format   Format // set by Sniff inside the run, for a truncated result
 	// tables is the number of tables (sheets) the output is shared by, when
 	// the converter knows it; 0 means unknown.
@@ -213,7 +221,7 @@ func runConverter(ctx context.Context, opt Options, lim limits, conv func(r *run
 			if p := recover(); p != nil {
 				switch p {
 				case errFull:
-					o = outcome{doc: Doc{Format: r.format, Markdown: r.w.String(), Truncated: true, NoTextLayer: r.noText}}
+					o = outcome{doc: Doc{Format: r.format, Markdown: r.w.String(), Truncated: true, NoTextLayer: r.noText, Pages: r.pages, PagesMore: r.more}}
 				case errAbort:
 					o = outcome{err: ErrTimeout}
 				case errNotDoc:
@@ -225,7 +233,7 @@ func runConverter(ctx context.Context, opt Options, lim limits, conv func(r *run
 			done <- o
 		}()
 		conv(r)
-		o = outcome{doc: Doc{Format: r.format, Markdown: r.w.String(), NoTextLayer: r.noText}}
+		o = outcome{doc: Doc{Format: r.format, Markdown: r.w.String(), NoTextLayer: r.noText, Pages: r.pages, PagesMore: r.more}}
 	}()
 	timer := time.NewTimer(opt.Timeout)
 	defer timer.Stop()

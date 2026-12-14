@@ -23,6 +23,7 @@ type Config struct {
 	Insecure      bool
 	MasterKey     []byte
 	LLM           LLMConfig
+	OCR           OCRConfig
 	Agent         AgentConfig
 	Process       ProcessConfig
 	API           APIConfig
@@ -90,6 +91,10 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.MasterKey = key
 
 	if cfg.LLM, err = loadLLM(getenv); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.OCR, err = loadOCR(getenv); err != nil {
 		return Config{}, err
 	}
 

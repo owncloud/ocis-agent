@@ -78,3 +78,16 @@ func TestEnvCarriesThePolicysWatchFoldersAsACopy(t *testing.T) {
 		t.Fatalf("every env needs its own copy: %v %v", again.WatchFolders, err)
 	}
 }
+
+func TestEnvCarriesTheOperatorsOCR(t *testing.T) {
+	f := newFixture(t)
+	b := f.deps().Env
+	if env, err := b.Env(bg, userID); err != nil || env.OCR != nil {
+		t.Fatalf("OCR is off by default: %+v %v", env.OCR, err)
+	}
+	o := &tools.OCR{MaxPages: 1, MaxBytes: 1, JobPages: 1}
+	b.OCR = o
+	if env, err := b.Env(bg, userID); err != nil || env.OCR != o {
+		t.Fatalf("OCR = %+v %v", env.OCR, err)
+	}
+}

@@ -28,6 +28,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/llm"
 	"github.com/owncloud/ocis-agent/backend/internal/memory"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
+	"github.com/owncloud/ocis-agent/backend/internal/ocr"
 	"github.com/owncloud/ocis-agent/backend/internal/queue"
 	"github.com/owncloud/ocis-agent/backend/internal/scheduler"
 	"github.com/owncloud/ocis-agent/backend/internal/secrets"
@@ -245,6 +246,11 @@ func (a *App) buildWorkers(opts Options) error {
 		}
 		provider = p
 	}
+	o, err := ocrTools(cfg.OCR, a.log)
+	if err != nil {
+		return err
+	}
+	a.env.OCR = o
 	rcfg := agent.Config{
 		MaxSteps: cfg.Agent.MaxSteps, MaxRuns: cfg.Agent.MaxRuns, MaxTokens: cfg.Agent.MaxTokens,
 		KillSwitch: cfg.Agent.KillSwitch, ShutdownRequeueDelay: a.shutdownRequeueDelay,
@@ -331,6 +337,22 @@ func (a *App) DebugAddr() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.debugAddr
+}
+
+// ocrTools builds the text recognition of files.read_text, or nil when no
+// OCR endpoint is configured.
+func ocrTools(o config.OCRConfig, log *slog.Logger) (*tools.OCR, error) {
+	if !o.Enabled() {
+		return nil, nil
+	}
+	c, err := ocr.New(ocr.Config{
+		BaseURL: o.BaseURL, APIKey: o.APIKey, Model: o.Model,
+		AllowedHosts: o.AllowedHosts, AllowHTTP: o.AllowHTTP, Timeout: o.Timeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("app: OCR client: %w", err)
+	}
+	return &tools.OCR{Client: c, MaxPages: o.MaxPages, MaxBytes: o.MaxBytes, JobPages: o.JobPages, Log: log}, nil
 }
 
 // openAIConfig is the client configuration for the operator's model endpoint.

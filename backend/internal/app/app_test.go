@@ -590,3 +590,43 @@ func TestTheModelClientGetsTheStreamingSettings(t *testing.T) {
 		t.Errorf("streaming on although the configuration turned it off: %+v", c)
 	}
 }
+
+// The operator's OCR settings reach the client and the tools; without
+// them, or in an api-only process, there is no OCR.
+func TestOCRIsWiredOnlyForTheWorkerRoleAndOnlyWhenConfigured(t *testing.T) {
+	log := quietLog()
+	o, err := ocrTools(config.OCRConfig{
+		BaseURL: "http://127.0.0.1:9/v1", Model: "mistral-ocr-latest", AllowHTTP: true,
+		Timeout: time.Minute, MaxPages: 7, MaxBytes: 1 << 20, JobPages: 30,
+	}, log)
+	if err != nil || o == nil || o.Client == nil || o.MaxPages != 7 || o.MaxBytes != 1<<20 || o.JobPages != 30 || o.Log != log {
+		t.Fatalf("OCR = %+v %v", o, err)
+	}
+	if o, err := ocrTools(config.OCRConfig{}, log); o != nil || err != nil {
+		t.Fatalf("off: %+v %v", o, err)
+	}
+	if _, err := ocrTools(config.OCRConfig{BaseURL: "https://ocr.example/v1", Model: "m"}, log); err == nil {
+		t.Fatal("a client without a key for a remote host must be refused")
+	}
+
+	on := map[string]string{"AGENT_OCR_BASE_URL": "https://ocr.example/v1", "AGENT_OCR_MODEL": "mistral-ocr-latest", "AGENT_OCR_API_KEY": "k"}
+	for roles, want := range map[string]bool{"worker": true, "api": false} {
+		extra := map[string]string{"AGENT_ROLES": roles}
+		for k, v := range on {
+			extra[k] = v
+		}
+		f := newFixture(t, extra)
+		a, err := Build(bg, f.cfg, f.st, Options{Provider: llmtest.New(), Log: quietLog()})
+		if err != nil {
+			t.Fatalf("%s: %v", roles, err)
+		}
+		if got := a.env.OCR != nil; got != want {
+			t.Errorf("%s: OCR wired = %v, want %v", roles, got, want)
+		}
+	}
+	f := newFixture(t, map[string]string{"AGENT_ROLES": "worker"})
+	a, err := Build(bg, f.cfg, f.st, Options{Provider: llmtest.New(), Log: quietLog()})
+	if err != nil || a.env.OCR != nil {
+		t.Fatalf("not configured: %v %v", a.env.OCR, err)
+	}
+}
