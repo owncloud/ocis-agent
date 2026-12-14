@@ -434,6 +434,22 @@ func TestListRejectsHostileHrefs(t *testing.T) {
 	}
 }
 
+func TestMoveCopyOntoItselfOrAnAncestorRefused(t *testing.T) {
+	f := newFixture(t)
+	f.s.PutFile(testDrive, "/d/a/s.txt", []byte("s"))
+	n := len(f.s.Requests())
+	for name, op := range map[string]func(ctx context.Context, cr Creds, drive, from, to string) error{"move": f.c.Move, "copy": f.c.Copy} {
+		for _, to := range []string{"/d/a/s.txt", "/d/a", "/d", "d/a/", "/d/a/s.txt/"} {
+			if err := op(bg, f.cr, testDrive, "/d/a/s.txt", to); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("%s onto %q = %v, want ErrInvalidPath", name, to, err)
+			}
+		}
+	}
+	if len(f.s.Requests()) != n {
+		t.Fatal("requests were sent")
+	}
+}
+
 func TestMoveCopyRootRefused(t *testing.T) {
 	f := newFixture(t)
 	f.s.PutFile(testDrive, "/a.md", []byte("a"))

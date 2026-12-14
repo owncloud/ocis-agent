@@ -34,7 +34,13 @@ func newClient(base string, insecure bool) *client {
 	return &client{base: base, http: &http.Client{Transport: tr}}
 }
 
+// do sends a request and reads at most 1 MiB of the response; a larger one
+// is an error, never a silent truncation.
 func (c *client) do(ctx context.Context, cr cred, method, path string, hdr map[string]string, body io.Reader) (response, error) {
+	return c.doLimit(ctx, cr, method, path, hdr, body, 1<<20)
+}
+
+func (c *client) doLimit(ctx context.Context, cr cred, method, path string, hdr map[string]string, body io.Reader, limit int64) (response, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
@@ -50,9 +56,12 @@ func (c *client) do(ctx context.Context, cr cred, method, path string, hdr map[s
 		return response{}, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return response{}, err
+	}
+	if int64(len(b)) > limit {
+		return response{}, fmt.Errorf("%s response larger than %d bytes", method, limit)
 	}
 	return response{status: resp.StatusCode, header: resp.Header, body: b}, nil
 }

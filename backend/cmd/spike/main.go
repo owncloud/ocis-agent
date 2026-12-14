@@ -1,5 +1,6 @@
-// Command spike is a throwaway probe for app-token self-renewal, SSE file events and
-// the WebDAV conditional-request behaviour the agent's write tools rely on. It
+// Command spike is a throwaway probe for app-token self-renewal, SSE file events,
+// the WebDAV conditional-request behaviour the agent's write tools rely on and
+// listing and restoring file versions and trash items. It
 // prints a markdown report on stdout. Never print a token: everything goes
 // through redact().
 package main
@@ -21,6 +22,7 @@ func main() {
 		pass      = flag.String("pass", "relativity", "oCIS user password (needs PROXY_ENABLE_BASIC_AUTH=true)")
 		insecure  = flag.Bool("insecure", true, "skip TLS verification (dev stack uses a self-signed cert)")
 		sseWindow = flag.Duration("sse-window", 15*time.Second, "how long to listen for SSE events per run")
+		probes    = flag.String("probes", "sse,conditional,restore,renewal", "comma-separated probes to run: sse, conditional, restore, renewal")
 	)
 	flag.Parse()
 
@@ -29,13 +31,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := run(*base, *user, *pass, *insecure, *sseWindow); err != nil {
+	on, err := enabled(*probes)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "spike:", err)
+		os.Exit(1)
+	}
+	if err := run(*base, *user, *pass, *insecure, *sseWindow, on); err != nil {
 		fmt.Fprintln(os.Stderr, "spike:", err)
 		os.Exit(1)
 	}
 }
 
-func run(base, user, pass string, insecure bool, window time.Duration) error {
+func run(base, user, pass string, insecure bool, window time.Duration, on map[string]bool) error {
 	ctx := context.Background()
 	c := newClient(strings.TrimRight(base, "/"), insecure)
 	out := os.Stdout
@@ -72,14 +79,36 @@ func run(base, user, pass string, insecure bool, window time.Duration) error {
 	}
 	fmt.Fprintf(out, "- personal drive id: `%s`\n\n", driveID)
 
-	fmt.Fprintln(out, "## SSE file events")
-	probeSSE(ctx, c, "app token (Basic auth)", app, driveID, window, out)
-	probeSSE(ctx, c, "user password (control)", owner, driveID, window, out)
-
-	probeConditional(ctx, c, app, driveID, out)
-
+	if on["sse"] {
+		fmt.Fprintln(out, "## SSE file events")
+		probeSSE(ctx, c, "app token (Basic auth)", app, driveID, window, out)
+		probeSSE(ctx, c, "user password (control)", owner, driveID, window, out)
+	}
+	if on["conditional"] {
+		probeConditional(ctx, c, app, driveID, out)
+	}
+	if on["restore"] {
+		probeRestore(ctx, c, app, driveID, out)
+	}
 	// The renewal probe runs last: it deletes the original token when renewal works, which
 	// would break the probes above.
-	probeRenewal(ctx, c, app, tok, out)
+	if on["renewal"] {
+		probeRenewal(ctx, c, app, tok, out)
+	}
 	return nil
+}
+
+// enabled parses the -probes list; an unknown or missing name is an error.
+func enabled(list string) (map[string]bool, error) {
+	on := map[string]bool{}
+	for _, p := range strings.Split(list, ",") {
+		p = strings.TrimSpace(p)
+		switch p {
+		case "sse", "conditional", "restore", "renewal":
+			on[p] = true
+		default:
+			return nil, fmt.Errorf("unknown probe %q (want sse, conditional, restore or renewal)", p)
+		}
+	}
+	return on, nil
 }
