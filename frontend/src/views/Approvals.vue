@@ -1,11 +1,21 @@
 <template>
-  <section class="agent-approvals agent-page">
+  <section ref="page" class="agent-approvals agent-page">
     <header class="agent-page-head agent-page-head--sticky">
       <div class="agent-page-titles">
         <h1 class="agent-page-title" v-text="title" />
       </div>
     </header>
     <div class="agent-page-body">
+      <section
+        v-if="approval && (focusExtra || focusNotice)"
+        class="agent-approvals-focus"
+        :aria-label="$gettext('The approval you opened')"
+        @focusin="extraHasFocus = true"
+        @focusout="extraHasFocus = false"
+      >
+        <p v-if="focusNotice" class="agent-notice agent-notice--warning" v-text="focusNotice" />
+        <ApprovalCard v-else-if="focusExtra" :approval="focusExtra" @decided="rereadFocus" />
+      </section>
 
       <section v-if="verify.length > 0" class="agent-verify" aria-labelledby="agent-verify-h">
         <h2 id="agent-verify-h" class="agent-section-title" v-text="$gettext('Outcome unknown — please verify')" />
@@ -88,7 +98,7 @@
           </oc-button>
         </h2>
         <div v-if="historyOpen" id="agent-history-body">
-          <ApprovalCard v-for="a in history" :key="a.id" :approval="a" />
+          <ApprovalCard v-for="a in historyShown" :key="a.id" :approval="a" />
           <p
             v-if="historyDone && !historyCursor && history.length === 0"
             v-text="$gettext('No decided approvals yet')"
@@ -115,12 +125,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useGettext } from 'vue3-gettext'
 import { useAgentStore } from '../stores/agent'
 import { usePlatform } from '../platform'
 import { createClient } from '../api/client'
-import { describeError, isAbortError } from '../api/errors'
+import { ApiError, describeError, isAbortError } from '../api/errors'
 import type { Approval, ApprovalState } from '../api/types'
 import EmptyState from '../components/state/EmptyState.vue'
 import ErrorState from '../components/state/ErrorState.vue'
@@ -128,10 +138,14 @@ import LoadingState from '../components/state/LoadingState.vue'
 import ApprovalCard from './approvals/ApprovalCard.vue'
 import JobGroup from './approvals/JobGroup.vue'
 import { provideDecisions } from './approvals/decisions'
+import { provideApprovalFocus } from './approvals/focus'
 import { APPID } from '../appid'
+import { coalesce } from '../util/coalesce'
 
-// job (the route's ?job=) shows only that job's pending approvals.
-const props = defineProps<{ job?: string }>()
+// job (the route's ?job=) shows only that job's pending approvals;
+// approval (?approval=) scrolls to that approval and focuses it, reading
+// it on its own (shown first) when no list holds it.
+const props = defineProps<{ job?: string; approval?: string }>()
 
 // HISTORY_PAGE is the page size of the history.
 const HISTORY_PAGE = 50
@@ -147,7 +161,7 @@ const store = useAgentStore()
 const platform = usePlatform()
 const client = createClient(platform)
 const { $gettext, interpolate } = useGettext()
-provideDecisions()
+const decisions = provideDecisions()
 
 const abort = new AbortController()
 onBeforeUnmount(() => abort.abort())
@@ -305,8 +319,161 @@ watch(
 // lists them (needs_verification), until the user confirms they checked.
 const verify = computed(() => store.approvals.verify)
 
+// --- focusing one approval ---
+const page = ref<HTMLElement | null>(null)
+const highlighted = provideApprovalFocus()
+const focusFetched = ref<Approval | null>(null)
+const focusError = ref<string | null>(null)
+let focusDone: string | null = null // the id already focused
+let focusAsked: string | null = null // the id already read on its own
+
+const listedIds = computed(() => {
+  const ids = new Set(verify.value.map((a) => a.id))
+  for (const g of groups.value) for (const a of g.items) ids.add(a.id)
+  return ids
+})
+// focusExtra: the approval read on its own, while no list shows it;
+// focusNotice: why it could not be read, also only while no list shows it
+const focusExtra = computed(() =>
+  focusFetched.value && !listedIds.value.has(focusFetched.value.id) ? focusFetched.value : null
+)
+const focusNotice = computed(() =>
+  focusError.value && props.approval && !listedIds.value.has(props.approval) ? focusError.value : null
+)
+
+// rereadFocus reads the approval shown on its own again after it was
+// decided there, so it shows its new state (and no buttons).
+const rereadFocus = async () => {
+  const id = focusFetched.value?.id
+  if (!id) return
+  // the same coalesced read as a change of the store's approvals; its
+  // failure keeps what is shown (the decision's own toast said what happened)
+  await reloadExtra()
+  // the pressed button is gone: the focus goes back to the card
+  await focusCard(id)
+}
+
+// While the approval read on its own can still change (pending, approved,
+// executing, or an uncertain outcome not yet acknowledged), every change
+// of the store's approvals (a jobs or activity change, a refresh) reads it
+// again, so a decision made elsewhere, an expiry, an ended job or new
+// arguments never leave stale buttons. It does not move the focus; an
+// overtaken answer is dropped.
+const CHANGING: string[] = [
+  'pending' satisfies ApprovalState,
+  'approved' satisfies ApprovalState,
+  'executing' satisfies ApprovalState
+]
+const canChange = (a: Approval) => CHANGING.includes(a.state) || (a.needs_verification && !a.acknowledged_at)
+let extraGen = 0
+const reloadExtra = coalesce(async () => {
+  const a = focusExtra.value
+  if (!a || !canChange(a)) return
+  const g = ++extraGen
+  try {
+    const next = await client.getApproval(a.id, abort.signal)
+    if (g !== extraGen || focusFetched.value?.id !== a.id) return
+    if (next && typeof next === 'object' && next.id === a.id) focusFetched.value = next
+  } catch (e) {
+    if (g !== extraGen || isAbortError(e) || focusFetched.value?.id !== a.id) return
+    if (e instanceof ApiError && e.code === 'not_found') {
+      focusFetched.value = null
+      focusError.value = $gettext('This approval no longer exists.')
+    }
+    // anything else keeps what is shown until the next change
+  }
+})
+// (while it is being decided here the decision's own reread follows)
+watch(
+  () => store.approvals,
+  () => {
+    const a = focusExtra.value
+    if (a && !decisions.busy(a.id)) void reloadExtra()
+  }
+)
+
+// cardOf finds the card to focus: the one read on its own first, then the
+// lists to verify and to decide (never the history, which leaves it out)
+const cardOf = (id: string) => {
+  for (const sel of ['.agent-approvals-focus', '.agent-verify', '.agent-pending']) {
+    const box = page.value?.querySelector(sel)
+    const el = [...(box?.querySelectorAll<HTMLElement>('[data-approval-id]') ?? [])].find((e) => e.dataset.approvalId === id)
+    if (el) return el
+  }
+  return undefined
+}
+
+// focusCard focuses the card of this approval once it is rendered, if the
+// page still shows that approval.
+const focusCard = async (id: string) => {
+  await nextTick()
+  if (props.approval !== id) return
+  cardOf(id)?.focus({ preventScroll: true })
+}
+
+// When the card read on its own goes because a list now holds the
+// approval, a focus inside it moves to the listed card (never to the body).
+let extraHasFocus = false
+watch(focusExtra, (now, before) => {
+  if (now || !before) return
+  const lost = extraHasFocus || document.activeElement === document.body || document.activeElement === null
+  extraHasFocus = false
+  if (lost) void focusCard(before.id)
+})
+
+const focusApproval = async () => {
+  const id = props.approval
+  if (!id || focusDone === id || !shownLoaded.value) return
+  await nextTick()
+  if (props.approval !== id) return
+  const el = cardOf(id)
+  if (el) {
+    focusDone = id
+    focusError.value = null
+    highlighted.value = id
+    el.scrollIntoView?.({ block: 'center' })
+    el.focus({ preventScroll: true })
+    return
+  }
+  if (focusAsked === id) return
+  focusAsked = id
+  try {
+    const a = await client.getApproval(id, abort.signal)
+    if (props.approval !== id) return
+    if (!a || typeof a !== 'object' || a.id !== id) throw new ApiError(502, 'internal')
+    focusFetched.value = a
+    focusError.value = null
+    await focusApproval()
+  } catch (e) {
+    if (isAbortError(e) || props.approval !== id) return
+    // only "not found" is final; anything else is read again on the next change
+    if (!(e instanceof ApiError && e.code === 'not_found')) focusAsked = null
+    focusError.value =
+      e instanceof ApiError && e.code === 'not_found' ? $gettext('This approval no longer exists.') : describeError(e, $gettext)
+  }
+}
+
+// a new approval starts afresh and is focused again; another change of
+// the query (the job filter) is not a new approval. Opening the very same
+// URL again is no navigation for the host's router, so nothing tells it.
+watch(
+  () => props.approval,
+  () => {
+    focusDone = null
+    focusAsked = null
+    focusFetched.value = null
+    focusError.value = null
+  }
+)
+watch([() => props.approval, shownLoaded, listedIds], () => void focusApproval(), { immediate: true })
+
 const historyOpen = ref(false)
 const history = ref<Approval[]>([])
+// the approval read on its own is shown once, above, not again in the history
+const historyShown = computed(() => {
+  const id = focusExtra.value?.id
+  return id ? history.value.filter((a) => a.id !== id) : history.value
+})
 const historyCursor = ref<string | null>(null)
 const historyLoading = ref(false)
 const historyError = ref<string | null>(null)
@@ -350,6 +517,14 @@ const toggleHistory = () => {
   border-color: var(--oc-color-swatch-danger-default);
   border-width: 2px;
   background: color-mix(in srgb, var(--oc-color-swatch-danger-default) 5%, var(--oc-color-background-default));
+}
+.agent-approvals .agent-card[data-approval-id] {
+  scroll-margin-top: 6rem;
+}
+.agent-approvals-focus {
+  display: flex;
+  flex-direction: column;
+  gap: var(--agent-space-2);
 }
 .agent-approvals .agent-verify > p {
   margin: 0;

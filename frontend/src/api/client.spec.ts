@@ -81,6 +81,20 @@ describe('createClient: request shape per method', () => {
       { decision: 'approve', args_hash: 'h1' }
     ],
     [
+      'decide part of the items',
+      (c) => c.decide(ID, 'approve', 'h1', ['1', '3']),
+      'POST',
+      `/approvals/${ID}/decision`,
+      { decision: 'approve', args_hash: 'h1', items: ['1', '3'] }
+    ],
+    [
+      'bulkDecide with items',
+      (c) => c.bulkDecide('approve', [{ id: ID, args_hash: 'h1', items: ['2'] }, { id: 'x', args_hash: 'h2' }]),
+      'POST',
+      '/approvals/bulk-decision',
+      { decision: 'approve', items: [{ id: ID, args_hash: 'h1', items: ['2'] }, { id: 'x', args_hash: 'h2' }] }
+    ],
+    [
       'bulkDecide',
       (c) => c.bulkDecide('reject', [{ id: ID, args_hash: 'h1' }]),
       'POST',
@@ -220,6 +234,35 @@ describe('createClient: path and query encoding', () => {
     const e = (await caught(client.getJob(id))) as ApiError
     expect(e).toBeInstanceOf(ApiError)
     expect(e.code).toBe('invalid_request')
+    expect(platform.fetch).not.toHaveBeenCalled()
+  })
+
+  it('accepts an item id of 64 bytes', async () => {
+    const { client, platform } = setup()
+    await client.decide(ID, 'approve', 'h', ['x'.repeat(64)])
+    expect(platform.fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses decision items that are empty, too many, not strings or sent with a rejection, without a request', async () => {
+    const { client, platform } = setup()
+    const bad: Array<() => Promise<unknown>> = [
+      () => client.decide(ID, 'approve', 'h', []),
+      () => client.decide(ID, 'reject', 'h', ['1']),
+      () => client.decide(ID, 'approve', 'h', [1 as unknown as string]),
+      () => client.decide(ID, 'approve', 'h', Array.from({ length: 501 }, (_, i) => String(i))),
+      () => client.decide(ID, 'approve', 'h', ['']),
+      () => client.decide(ID, 'approve', 'h', ['x'.repeat(65)]),
+      // 22 three-byte characters are 66 bytes
+      () => client.decide(ID, 'approve', 'h', ['€'.repeat(22)]),
+      () => client.decide(ID, 'approve', 'h', ['1', '2', '1']),
+      () => client.bulkDecide('approve', [{ id: ID, args_hash: 'h', items: [] }]),
+      () => client.bulkDecide('reject', [{ id: ID, args_hash: 'h', items: ['1'] }])
+    ]
+    for (const call of bad) {
+      const e = (await caught(call())) as ApiError
+      expect(e).toBeInstanceOf(ApiError)
+      expect(e.code).toBe('invalid_request')
+    }
     expect(platform.fetch).not.toHaveBeenCalled()
   })
 

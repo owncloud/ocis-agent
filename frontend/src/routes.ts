@@ -38,8 +38,12 @@ export const buildRoutes = (
         path: 'approvals',
         name: 'approvals',
         component: () => import('./views/Approvals.vue'),
-        // ?job=<id> shows only that job's approvals
-        props: (route) => ({ job: typeof route.query.job === 'string' ? route.query.job : undefined }),
+        // ?job=<id> shows only that job's approvals; ?approval=<id> scrolls
+        // to that approval and focuses it (fetched when it is not listed)
+        props: (route) => ({
+          job: typeof route.query.job === 'string' ? route.query.job : undefined,
+          approval: typeof route.query.approval === 'string' ? route.query.approval : undefined
+        }),
         meta: { authContext: 'user', title: gettext('Approvals') }
       },
       {

@@ -60,10 +60,10 @@ const serve = (
 const isPendingList = (c: Call) =>
   c.path === '/approvals' && !c.query.has('state') && !c.query.has('needs_verification')
 
-const setup = async (handler: Handler, props: { job?: string } = {}) => {
+const setup = async (handler: Handler, props: { job?: string; approval?: string } = {}) => {
   const server = fakeServer(handler)
   const { store, platform } = await startStore(server)
-  wrapper = mount(Approvals, { props, global: { provide: { [PLATFORM_KEY as symbol]: platform } } })
+  wrapper = mount(Approvals, { props, attachTo: document.body, global: { provide: { [PLATFORM_KEY as symbol]: platform } } })
   await flushPromises()
   return { w: wrapper, server, platform, store }
 }
@@ -699,5 +699,190 @@ describe('Approvals during an outage', () => {
   it('shows an empty state with an icon', async () => {
     const { w } = await setup(serve({ pending: [] }))
     expect(w.find('.agent-approvals-empty [data-stub=OcIcon]').attributes('data-icon')).toBe('checkbox-circle')
+  })
+
+  describe('focusing one approval (?approval=)', () => {
+    const focusedId = () => (document.activeElement as HTMLElement | null)?.dataset.approvalId
+
+    it('scrolls to a listed approval and focuses it', async () => {
+      const { w } = await setup(serve({ pending: [approvalOf('a1'), approvalOf('a2')] }), { approval: 'a2' })
+      await flushPromises()
+      expect(focusedId()).toBe('a2')
+      expect(w.find('.agent-approvals-focus').exists()).toBe(false)
+      // highlighted until the focus leaves it
+      const card = w.find('[data-approval-id="a2"]')
+      expect(card.classes()).toContain('agent-card--focused')
+      expect(w.find('[data-approval-id="a1"]').classes()).not.toContain('agent-card--focused')
+      await card.trigger('focusout', { relatedTarget: null })
+      expect(w.find('[data-approval-id="a2"]').classes()).not.toContain('agent-card--focused')
+    })
+
+    it('fetches an approval that is not listed and shows it first', async () => {
+      const { w, server } = await setup(
+        serve({ pending: [approvalOf('a1')] }, {}, (c) =>
+          c.path === '/approvals/a9' ? json(approvalOf('a9', { state: 'executed' })) : undefined
+        ),
+        { approval: 'a9' }
+      )
+      await flushPromises()
+      expect(server.count('GET', '/approvals/a9')).toBe(1)
+      expect(w.find('.agent-approvals-focus [data-approval-id="a9"]').exists()).toBe(true)
+      expect(focusedId()).toBe('a9')
+    })
+
+    it('reads a fetched approval again once it is decided there', async () => {
+      let state = 'pending'
+      const { w, server } = await setup(
+        serve({ pending: [] }, {}, (c) =>
+          c.method === 'GET' && c.path === '/approvals/a9'
+            ? json(approvalOf('a9', { state }))
+            : c.path === '/approvals/a9/decision'
+              ? ((state = 'approved'), json(approvalOf('a9', { state: 'approved' })))
+              : undefined
+        ),
+        { approval: 'a9' }
+      )
+      await flushPromises()
+      expect(button(w, 'Approve')).toBeDefined()
+      await button(w, 'Approve')!.trigger('click')
+      await flushPromises()
+      expect(server.count('GET', '/approvals/a9')).toBe(2)
+      expect(button(w, 'Approve')).toBeUndefined()
+      expect(w.find('.agent-approvals-focus').text()).toContain('Approved, waiting to run')
+      // the pressed button is gone: the focus goes back to the card
+      expect(focusedId()).toBe('a9')
+    })
+
+    it('reads the approval shown on its own again when the approvals change, so it never shows stale buttons', async () => {
+      let a9 = approvalOf('a9')
+      const { w, store, server } = await setup(
+        serve({ pending: [] }, {}, (c) => (c.method === 'GET' && c.path === '/approvals/a9' ? json(a9) : undefined)),
+        { approval: 'a9' }
+      )
+      await flushPromises()
+      expect(button(w, 'Approve')).toBeDefined()
+      ;(document.activeElement as HTMLElement).blur()
+      // decided elsewhere (another tab, the chat)
+      a9 = approvalOf('a9', { state: 'rejected', outcome: { state: 'rejected', summary: '', reason: '', diff: '' } })
+      await store.refreshApprovals()
+      await flushPromises()
+      expect(server.count('GET', '/approvals/a9')).toBe(2)
+      expect(button(w, 'Approve')).toBeUndefined()
+      // a background reread does not move the focus
+      expect(focusedId()).toBeUndefined()
+      // a settled one that cannot change any more is not read again
+      await store.refreshApprovals()
+      await flushPromises()
+      expect(server.count('GET', '/approvals/a9')).toBe(2)
+    })
+
+    it('moves the focus to the listed card when the one read on its own goes', async () => {
+      const pending: Approval[] = []
+      const { w, store } = await setup(
+        serve({ pending }, {}, (c) => (c.method === 'GET' && c.path === '/approvals/a7' ? json(approvalOf('a7')) : undefined)),
+        { approval: 'a7' }
+      )
+      await flushPromises()
+      expect(w.find('.agent-approvals-focus [data-approval-id="a7"]').exists()).toBe(true)
+      expect(focusedId()).toBe('a7')
+      pending.push(approvalOf('a7'))
+      await store.refreshApprovals()
+      await flushPromises()
+      expect(w.find('.agent-approvals-focus').exists()).toBe(false)
+      expect(focusedId()).toBe('a7')
+      expect(document.activeElement?.closest('.agent-pending')).not.toBeNull()
+    })
+
+    it('reads the approval again after a failure other than not found', async () => {
+      let fail = true
+      const pending: Approval[] = []
+      const { w, store, server } = await setup(
+        serve({ pending }, {}, (c) =>
+          c.method === 'GET' && c.path === '/approvals/a8' ? (fail ? apiErr(503, 'unavailable') : json(approvalOf('a8'))) : undefined
+        ),
+        { approval: 'a8' }
+      )
+      await flushPromises()
+      expect(w.find('.agent-approvals-focus .agent-notice').exists()).toBe(true)
+      fail = false
+      await store.refreshApprovals()
+      await flushPromises()
+      expect(server.count('GET', '/approvals/a8')).toBe(2)
+      expect(w.find('.agent-approvals-focus [data-approval-id="a8"]').exists()).toBe(true)
+    })
+
+    it('drops the error once a list holds the approval', async () => {
+      const pending: Approval[] = []
+      const { w, store } = await setup(serve({ pending }), { approval: 'a5' })
+      await flushPromises()
+      expect(w.find('.agent-approvals-focus').text()).toBe('This approval no longer exists.')
+      pending.push(approvalOf('a5'))
+      await store.refreshApprovals()
+      await flushPromises()
+      expect(w.find('.agent-approvals-focus').exists()).toBe(false)
+      expect((document.activeElement as HTMLElement | null)?.dataset.approvalId).toBe('a5')
+    })
+
+    it('does not focus again when only another part of the query changes', async () => {
+      const a1 = approvalOf('a1', { job_id: 'j1' })
+      const { w } = await setup(serve({ pending: [a1, approvalOf('a2', { job_id: 'j2' })] }), { approval: 'a1' })
+      await flushPromises()
+      expect(focusedId()).toBe('a1')
+      ;(document.activeElement as HTMLElement).blur()
+      await w.setProps({ approval: 'a1', job: 'j1' })
+      await flushPromises()
+      expect(focusedId()).toBeUndefined()
+    })
+
+    it('focuses again on every navigation to an approval', async () => {
+      const { w } = await setup(serve({ pending: [approvalOf('a1'), approvalOf('a2')] }), { approval: 'a2' })
+      await flushPromises()
+      expect(focusedId()).toBe('a2')
+      ;(document.activeElement as HTMLElement).blur()
+      await w.setProps({ approval: undefined })
+      await w.setProps({ approval: 'a2' })
+      await flushPromises()
+      expect(focusedId()).toBe('a2')
+    })
+
+    it('shows the opened approval once, also when the history lists it', async () => {
+      const done = approvalOf('a9', { state: 'executed' })
+      const { w } = await setup(
+        serve({ pending: [] }, {}, (c) => {
+          if (c.method === 'GET' && c.path === '/approvals/a9') return json(done)
+          if (c.method === 'GET' && c.path === '/approvals' && c.query.get('state') === 'all')
+            return json({ approvals: [done, approvalOf('h2', { state: 'rejected' })], next_cursor: null })
+          return undefined
+        }),
+        { approval: 'a9' }
+      )
+      await flushPromises()
+      await w.find('#agent-history-toggle').trigger('click')
+      await flushPromises()
+      expect(w.findAll('[data-approval-id="a9"]')).toHaveLength(1)
+      expect(w.find('#agent-history-body [data-approval-id="h2"]').exists()).toBe(true)
+      expect(document.activeElement?.closest('.agent-approvals-focus')).not.toBeNull()
+    })
+
+    it('scrolls the opened approval to the middle, clear of the sticky header', async () => {
+      const calls: unknown[] = []
+      const orig = HTMLElement.prototype.scrollIntoView
+      HTMLElement.prototype.scrollIntoView = function (o?: boolean | ScrollIntoViewOptions) {
+        calls.push(o)
+      }
+      try {
+        await setup(serve({ pending: [approvalOf('a1')] }), { approval: 'a1' })
+        await flushPromises()
+        expect(calls).toEqual([{ block: 'center' }])
+      } finally {
+        HTMLElement.prototype.scrollIntoView = orig
+      }
+    })
+
+    it('says so when the approval does not exist', async () => {
+      const { w } = await setup(serve({}), { approval: 'gone' })
+      await flushPromises()
+      expect(w.find('.agent-approvals-focus').text()).toBe('This approval no longer exists.')
+    })
   })
 })

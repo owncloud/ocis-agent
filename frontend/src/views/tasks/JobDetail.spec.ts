@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import JobDetail from './JobDetail.vue'
 import { PLATFORM_KEY } from '../../platform'
-import { apiErr, gatewayErr, approvalOf } from '../../test/fixtures'
+import { apiErr, gatewayErr, approvalOf, json } from '../../test/fixtures'
 import { fakeServer, startStore, type Handler } from '../../test/server'
 import { jobOf, jobsHandler, jobsState, stepOf, type JobsState } from '../../test/jobs'
 import { useJobsStore } from '../../stores/jobs'
@@ -275,5 +275,54 @@ describe('JobDetail during an outage', () => {
     expect(side.find('.agent-job-detail-facts').exists()).toBe(true)
     expect(side.find('.agent-job-detail-state').classes()).toEqual(expect.arrayContaining(['agent-chip', 'agent-chip--danger']))
     expect(side.find('.agent-job-detail-trigger').classes()).toContain('agent-chip--neutral')
+  })
+
+  it('shows the item records of an executed reorganization', async () => {
+    const st = jobsState({
+      jobs: [jobOf('j1', { state: 'succeeded' })],
+      steps: { j1: [stepOf(1, { kind: 'tool', tool: 'files.reorganize', approval_id: 'r1' })] },
+      results: {
+        j1: [
+          approvalOf('r1', {
+            job_id: 'j1',
+            tool: 'files.reorganize',
+            state: 'executed',
+            outcome: {
+              state: 'done',
+              summary: '',
+              reason: '',
+              diff: '',
+              items: [
+                { id: '1', op: 'mkdir', path: '/D/Inv', status: 'done' },
+                { id: '2', op: 'move', from: '/D/a', to: '/D/Inv/a', status: 'skipped', reason: 'the source changed since the approval' }
+              ]
+            }
+          })
+        ]
+      }
+    })
+    const { w } = await setup(st)
+    const sec = w.find('.agent-job-detail-results')
+    expect(sec.find('h3').text()).toBe('Results of actions')
+    expect(sec.find('.agent-outcome-counts').text()).toBe('1 done, 1 skipped')
+    expect(sec.find('.agent-outcome-open li').text()).toBe('Skipped Move /D/a to /D/Inv/a — the source changed since the approval')
+  })
+
+  it('says when more results exist than were read', async () => {
+    const rec = approvalOf('r1', {
+      job_id: 'j1',
+      tool: 'files.reorganize',
+      state: 'executed',
+      outcome: { state: 'done', summary: '', reason: '', diff: '', items: [{ id: '1', op: 'mkdir', path: '/D/Inv', status: 'done' }] }
+    })
+    const st = jobsState({
+      jobs: [jobOf('j1', { state: 'succeeded' })],
+      steps: { j1: [stepOf(1, { kind: 'tool', tool: 'files.reorganize', approval_id: 'r1' })] }
+    })
+    let n = 0
+    const { w } = await setup(st, 'j1', (c) =>
+      c.path === '/approvals' && c.query.get('state') === 'all' ? json({ approvals: n++ === 0 ? [rec] : [], next_cursor: 'c' + n }) : undefined
+    )
+    expect(w.find('.agent-job-detail-results-more').text()).toBe('More results not shown.')
   })
 })

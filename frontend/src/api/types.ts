@@ -278,6 +278,7 @@ export type Decision = 'approve' | 'reject'
 export interface DecisionItem {
   id: string
   args_hash: string
+  items?: string[] // approve only these items (files.reorganize)
 }
 
 export interface Conversation {

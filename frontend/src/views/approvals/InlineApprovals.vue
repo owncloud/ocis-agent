@@ -1,7 +1,7 @@
 <template>
   <div ref="root" class="agent-inline-approvals" @focusin="setInside(true)" @focusout="setInside(false)">
     <p v-if="error" role="alert" v-text="error" />
-    <BulkDecide v-if="live.length > 1" :live="live" @decided="markAll" @attempted="emit('settled')" />
+    <BulkDecide v-if="live.length > 1" :live="live" compact @decided="markAll" @attempted="emit('settled')" />
     <template v-for="a in items" :key="a.id">
       <p v-if="decidedHere.has(a.id)" class="agent-inline-decided" tabindex="-1" :data-id="a.id">
         <oc-icon :name="decidedHere.get(a.id) === 'approve' ? 'checkbox-circle' : 'close-circle'" size="small" />
