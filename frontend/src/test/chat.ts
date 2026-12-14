@@ -1,4 +1,4 @@
-import type { Approval, Conversation, Message, MessageJob, Sent } from '../api/types'
+import type { Approval, ContextItem, Conversation, Message, MessageJob, Sent } from '../api/types'
 import { apiErr, json } from './fixtures'
 import type { Call, Handler } from './server'
 
@@ -13,6 +13,22 @@ export const conversationOf = (id: string, over: Partial<Conversation> = {}): Co
   skill_bound: false,
   ...over
 })
+
+// contextItemOf is a context item as the server stores it for a path (the
+// file id is "f" + the path; a path without a dot is a folder).
+export const contextItemOf = (path: string, over: Partial<ContextItem> = {}): ContextItem => {
+  const name = path.slice(path.lastIndexOf('/') + 1)
+  const folder = !name.includes('.')
+  return {
+    path,
+    file_id: 'f' + path,
+    type: folder ? 'folder' : 'file',
+    name,
+    size: folder ? null : 10,
+    modified: '2026-01-01T09:00:00Z',
+    ...over
+  }
+}
 
 export const messageOf = (id: string, over: Partial<Message> = {}): Message => ({
   id,
@@ -34,7 +50,8 @@ export const jobOfMessage = (id: string, state: string, over: Partial<MessageJob
   error: '',
   partial: '',
   partial_state: '',
-  skill: '', skill_explicit: null,
+  skill: '',
+  skill_explicit: null,
   ...over
 })
 
@@ -47,6 +64,7 @@ export interface ChatState {
   approvals: Record<string, Approval[]> // pending approvals per job
   sent: Partial<Sent> // overrides of the 202 body
   failSend?: Response // the response of every send while set
+  skills: string[] // the names a '/name' message runs with
   nextId: number
 }
 
@@ -55,6 +73,7 @@ export const chatState = (over: Partial<ChatState> = {}): ChatState => ({
   messages: {},
   approvals: {},
   sent: {},
+  skills: [],
   nextId: 100,
   ...over
 })
@@ -80,10 +99,17 @@ export const chatHandler =
   (st: ChatState): Handler =>
   (c: Call) => {
     if (c.path === '/conversations') {
-      if (c.method === 'GET') return page(st.conversations, c, 'conversations')
+      if (c.method === 'GET') {
+        const fileId = c.query.get('file_id')
+        const list =
+          fileId === null ? st.conversations : st.conversations.filter((x) => x.context?.some((i) => i.file_id === fileId))
+        return page(list, c, 'conversations')
+      }
       if (c.method === 'POST') {
-        const title = (c.body as { title?: string } | undefined)?.title ?? ''
-        const conv = conversationOf('c' + st.nextId++, { title })
+        const body = c.body as { title?: string; context?: { path: string }[] } | undefined
+        const title = body?.title ?? ''
+        const context = (body?.context ?? []).map((i) => contextItemOf(i.path))
+        const conv = conversationOf('c' + st.nextId++, { title, context, skill_choice: null })
         st.conversations.unshift(conv)
         st.messages[conv.id] = []
         return json(conv, 201)
@@ -114,12 +140,26 @@ export const chatHandler =
       if (c.method === 'POST') {
         if (st.failSend) return st.failSend.clone()
         const jobId = 'j' + st.nextId++
-        const job = jobOfMessage(jobId, 'queued')
-        const m = userMessage('m' + st.nextId++, job, (c.body as { content: string }).content)
+        const content = (c.body as { content: string }).content
+        // like the server: a known /name runs with it, a lone / without, any
+        // other text inherits the previous question's skill
+        // (a /name ends at whitespace or , . : ; ! ?, a lone / only at whitespace)
+        const cmd = /^\/(?:([a-z][a-z0-9-]*)(?=[\s,.:;!?]|$)|(?=\s|$))/.exec(content)
+        const named = cmd?.[1] ?? ''
+        const previous = list.find((x) => x.role === 'user' && x.job)?.job?.skill ?? ''
+        const skill = cmd && named === '' ? '' : st.skills.includes(named) ? named : previous
+        const explicit = cmd && named === '' ? '' : st.skills.includes(named) ? named : null
+        const job = jobOfMessage(jobId, 'queued', { skill, skill_explicit: explicit })
+        // the conversation's skill_choice follows the user's explicit choices
+        const ci = st.conversations.findIndex((x) => x.id === id)
+        if (ci >= 0 && explicit !== null) {
+          st.conversations[ci] = { ...st.conversations[ci], skill_choice: explicit, skill_bound: true }
+        }
+        const m = userMessage('m' + st.nextId++, job, content)
         list.unshift(m)
         const sent: Sent = {
           message: m,
-          job: { id: jobId, state: 'queued', skill: '', skill_explicit: null },
+          job: { id: jobId, state: 'queued', skill, skill_explicit: explicit },
           agent: { paused: false, pause_reason: '', kill_switch: false },
           ...st.sent
         }

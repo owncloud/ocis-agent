@@ -8,6 +8,7 @@ import type {
   AuditVerify,
   Conversation,
   ConversationPage,
+  SkillList,
   Decision,
   DecisionItem,
   Job,
@@ -52,6 +53,13 @@ export interface ApprovalListParams extends PageParams {
   jobId?: string
   needsVerification?: boolean // only the approvals whose outcome the user should check
 }
+
+export interface ConversationListParams extends PageParams {
+  fileId?: string // only the conversations whose context holds this item
+}
+
+// The most items a conversation's context may have (the server's limit).
+export const MAX_CONTEXT_ITEMS = 20
 
 export interface JobListParams extends PageParams {
   state?: string
@@ -107,9 +115,13 @@ export interface ApiClient {
   // runProactive starts a review now (202 with the job; 409 with a code
   // saying why not, 429 during the cooldown).
   runProactive(signal?: AbortSignal): Promise<Job>
-  listConversations(params?: PageParams, signal?: AbortSignal): Promise<ConversationPage>
+  listConversations(params?: ConversationListParams, signal?: AbortSignal): Promise<ConversationPage>
   getConversation(id: string, signal?: AbortSignal): Promise<Conversation>
   createConversation(title?: string, signal?: AbortSignal): Promise<Conversation>
+  // createConversationAbout starts a conversation about 1 to 20 paths of the
+  // personal drive (400 bad_context with the item's index otherwise).
+  createConversationAbout(paths: string[], title?: string, signal?: AbortSignal): Promise<Conversation>
+  listSkills(signal?: AbortSignal): Promise<SkillList>
   renameConversation(id: string, title: string, signal?: AbortSignal): Promise<Conversation>
   deleteConversation(id: string, signal?: AbortSignal): Promise<void>
   listMessages(conversationId: string, params?: PageParams, signal?: AbortSignal): Promise<MessagePage>
@@ -170,7 +182,7 @@ const memoryPath = (name: unknown): string => {
   throw invalid()
 }
 
-type QueryKind = 'string' | 'name' | 'tool' | 'limit100' | 'limit200' | 'seq' | 'descSeq' | 'order' | 'true'
+type QueryKind = 'fileId' | 'string' | 'name' | 'tool' | 'limit100' | 'limit200' | 'seq' | 'descSeq' | 'order' | 'true'
 
 // a page limit within the server's cap of the route
 const limitUpTo = (max: number) => (v: unknown) =>
@@ -178,6 +190,8 @@ const limitUpTo = (max: number) => (v: unknown) =>
 
 const QUERY_RULES: Record<QueryKind, (v: unknown) => boolean> = {
   string: (v) => typeof v === 'string' && v.length <= MAX_VALUE_LEN,
+  // an oCIS file id: printable ASCII without spaces
+  fileId: (v) => typeof v === 'string' && /^[\x21-\x7e]{1,512}$/.test(v),
   name: (v) => typeof v === 'string' && /^[a-z_]{1,32}$/.test(v),
   tool: (v) => typeof v === 'string' && /^[a-z0-9_.]{1,64}$/.test(v),
   // the server's page caps: approvals and chat 100, jobs and audit 200
@@ -351,6 +365,7 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
     const retryAfter = parseRetryAfter(res.headers.get('Retry-After'))
     let code = codeOfStatus(res.status)
     let envelope = false
+    let index: number | undefined
     const text = await readText(res, signal).catch((e) => {
       if (signal?.aborted) throw e
       return ''
@@ -364,6 +379,10 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
       if (typeof c === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(c)) {
         code = c
         envelope = true
+        const i = (doc as { error: { index?: unknown } }).error.index
+        if (c === 'bad_context' && typeof i === 'number' && Number.isInteger(i) && i >= 0 && i < MAX_CONTEXT_ITEMS) {
+          index = i
+        }
       }
     } catch {
       // not JSON: keep the status-derived code
@@ -371,7 +390,7 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
     // a gateway error without the sidecar's error body: the sidecar is not
     // answering
     const gateway = !envelope && (res.status === 502 || res.status === 503 || res.status === 504)
-    return new ApiError(res.status, gateway ? 'unavailable' : code, retryAfter, gateway)
+    return new ApiError(res.status, gateway ? 'unavailable' : code, retryAfter, gateway, gateway ? undefined : index)
   }
 
   // send makes the request (and the one 401 retry) and returns a 2xx
@@ -552,10 +571,17 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
     getJob: async (id, signal) => get('/jobs/' + segment(id), signal),
     cancelJob: async (id, signal) => post('/jobs/' + segment(id) + '/cancel', {}, signal),
     runProactive: async (signal) => post('/proactive/run', {}, signal),
-    listConversations: async (params, signal) => get('/conversations' + query(pageQuery(params, 'limit100')), signal),
+    listConversations: async (params, signal) =>
+      get('/conversations' + query([['file_id', params?.fileId, 'fileId'], ...pageQuery(params, 'limit100')]), signal),
     getConversation: async (id, signal) => get('/conversations/' + segment(id), signal),
     createConversation: async (title, signal) =>
       post('/conversations', title === undefined ? {} : { title: text(title) }, signal),
+    createConversationAbout: async (paths, title, signal) => {
+      if (!Array.isArray(paths) || paths.length < 1 || paths.length > MAX_CONTEXT_ITEMS) throw invalid()
+      const context = paths.map((p) => ({ path: text(p) }))
+      return post('/conversations', title === undefined ? { context } : { title: text(title), context }, signal)
+    },
+    listSkills: (signal) => get('/skills', signal),
     renameConversation: async (id, title, signal) =>
       call({ method: 'PUT', path: '/conversations/' + segment(id), body: { title: text(title) }, signal }),
     deleteConversation: async (id, signal) =>

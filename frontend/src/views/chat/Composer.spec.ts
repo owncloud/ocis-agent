@@ -17,6 +17,29 @@ describe('Composer', () => {
     w.unmount()
   })
 
+  it('lets the parent take a key first, and puts combobox attributes on the textarea only', async () => {
+    const w = mount(Composer, {
+      props: {
+        modelValue: '/ti',
+        inputAttrs: { role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'list-1' },
+        onKeydown: (e: KeyboardEvent) => {
+          if (e.key === 'Enter') e.preventDefault()
+        }
+      } as never,
+      attachTo: document.body
+    })
+    await w.vm.$nextTick()
+    const ta = w.find('textarea')
+    expect(ta.attributes('role')).toBe('combobox')
+    expect(ta.attributes('aria-controls')).toBe('list-1')
+    expect(w.find('[data-stub="OcTextarea"]').attributes('role')).toBeUndefined()
+    ta.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }))
+    expect(w.emitted('send')).toBeUndefined() // the parent took it
+    await w.setProps({ inputAttrs: { role: undefined } } as never)
+    expect(w.find('textarea').attributes('role')).toBeUndefined()
+    w.unmount()
+  })
+
   it('grows from 2 to 8 rows with the lines typed', async () => {
     const w = mountComposer()
     const rows = () => w.find('textarea').attributes('rows')

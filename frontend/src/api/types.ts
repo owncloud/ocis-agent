@@ -281,11 +281,25 @@ export interface DecisionItem {
   items?: string[] // approve only these items (files.reorganize)
 }
 
+// The kind of a context item (as oCIS reported it at creation).
+export type ContextItemType = 'file' | 'folder'
+
+// One item of the selection a conversation was started about.
+export interface ContextItem {
+  path: string // untrusted
+  file_id: string
+  type: ContextItemType | (string & {})
+  name: string // untrusted
+  size: number | null // a file's size in bytes; null for a folder
+  modified: string | null
+}
+
 export interface Conversation {
   id: string
   title: string // untrusted
   created_at: string | null
   updated_at: string | null
+  context?: ContextItem[] // [] without a selection; absent from an older server
   // what a plain follow-up would inherit now: the skill of the user's newest
   // /name (still known and fitting), '' after a lone '/', null for none
   // (also when the chosen skill is gone or no longer fits)

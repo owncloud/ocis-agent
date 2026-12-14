@@ -7,6 +7,7 @@ import { byId, listOf, mergeHead } from '../util/lists'
 import type { Approval, Conversation, JobState, Message, PartialState, PauseReason, Sent } from '../api/types'
 import { MAX_MESSAGE_BYTES, MAX_TITLE_CHARS, checkMessage, checkTitle, type TextProblem } from '../util/chatText'
 import { formatDuration } from '../util/format'
+import { visibleText } from '../util/visibleText'
 
 // Page sizes (the server caps chat pages at 100).
 export const CONVERSATION_PAGE = 50
@@ -26,6 +27,21 @@ export interface SendError {
   message: string // a fixed text
   retryAfter?: number // seconds, as the server said
 }
+
+// A selection a conversation is started about: the paths go to the server,
+// the names (untrusted) only name a refused item.
+export interface StartContextItem {
+  path: string
+  name: string
+}
+
+export interface StartOptions {
+  context?: StartContextItem[]
+  onError?: (e: SendError) => void // where the refusals of a context send go
+}
+
+// The longest item name a refusal repeats.
+const MAX_NAME_CHARS = 120
 
 export interface JobApprovals {
   items: Approval[]
@@ -530,7 +546,11 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
         dropConversation(id)
       }
       if (open) sendError.value = err
-      else if (starting.value) landingError.value = err // the route never landed
+      else if (starting.value) {
+        // the route never landed
+        if (startSink) startSink(err)
+        else landingError.value = err
+      }
       return false
     } finally {
       if (g === sessionGen) sendingIn.delete(id)
@@ -539,19 +559,37 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
 
   // createConversation creates one (untitled unless given a title) at the
   // top of the list; null after a refusal (actionError says why).
-  const createConversation = async (title?: string): Promise<Conversation | null> => {
+  // With a context it starts a conversation about those items (a refused
+  // item is named in actionError).
+  // createRefusal is the code of the last refused create ('' after a success)
+  let createRefusal = ''
+  const createConversation = async (title?: string, context?: StartContextItem[]): Promise<Conversation | null> => {
     const s = session()
     if (!s) return null
     actionError.value = null
+    createRefusal = ''
     try {
-      const c = await s.client.createConversation(title, s.signal)
+      const c = context
+        ? await s.client.createConversationAbout(
+            context.map((i) => i.path),
+            title,
+            s.signal
+          )
+        : await s.client.createConversation(title, s.signal)
       if (bound !== s || !c || typeof c.id !== 'string') return null
       conversations.value = [c, ...conversations.value.filter((x) => x.id !== c.id)]
       needsEnrol.value = false
       return c
     } catch (e) {
       if (bound !== s || isAbortError(e)) return null
-      if (e instanceof ApiError && e.status === 409 && e.code === 'limit_reached') {
+      createRefusal = e instanceof ApiError ? e.code : 'internal'
+      if (e instanceof ApiError && e.code === 'bad_context' && context && e.index !== undefined && context[e.index]) {
+        const chars = Array.from(visibleText(context[e.index].name).text)
+        const name = chars.length > MAX_NAME_CHARS ? chars.slice(0, MAX_NAME_CHARS).join('') + '…' : chars.join('')
+        actionError.value = s
+          .gettext('“%{name}” cannot be used. It may have been moved or deleted, or it is not in your personal files.')
+          .replace('%{name}', () => name)
+      } else if (e instanceof ApiError && e.status === 409 && e.code === 'limit_reached') {
         actionError.value = s.gettext(
           'You have 200 conversations, the most there can be. Delete one to start a new one.'
         )
@@ -587,35 +625,66 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
   // order. One at a time: a second call while one runs does nothing. A
   // refusal before the create leaves the draft on the landing; after it the
   // text is the new conversation's draft and send refusals are shown there.
-  const startConversation = async (text: string, go: (id: string) => void): Promise<boolean> => {
+  // With opts.context the conversation is about those items (the Files
+  // sidebar); the landing's draft and error are then left alone: refusals
+  // go to opts.onError instead. go gets the created conversation too and
+  // returns false when the screen no longer wants it opened (the Files
+  // panel's selection changed, or the server's context is not the
+  // selection): nothing is sent, and the text stays its draft.
+  let startSink: ((e: SendError) => void) | null = null
+  const startConversation = async (
+    text: string,
+    go: (id: string, c: Conversation) => void | boolean,
+    opts: StartOptions = {}
+  ): Promise<boolean> => {
     if (starting.value) return false
     const s = session()
     if (!s) return false
+    const sink = opts.context
+      ? (opts.onError ?? (() => {}))
+      : (e: SendError | null) => {
+          landingError.value = e
+        }
     const refused = checkSend(text)
     if (refused) {
-      landingError.value = refused
+      sink(refused)
       return false
     }
     starting.value = true
-    landingError.value = null
+    if (!opts.context) landingError.value = null
+    startSink = opts.context ? sink : null
     const g = sessionGen
     try {
-      const c = await createConversation()
+      const c = await createConversation(undefined, opts.context)
       if (g !== sessionGen) return false
       if (!c) {
-        landingError.value = { code: 'create_failed', message: actionError.value ?? '' }
+        sink({ code: createRefusal === 'bad_context' ? 'bad_context' : 'create_failed', message: actionError.value ?? '' })
         actionError.value = null
         return false
       }
       draftByConversation[c.id] = text
-      landingDraft.value = ''
-      go(c.id)
+      if (!opts.context) landingDraft.value = ''
+      if (go(c.id, c) === false) return false
       await whenOpen(c.id)
       if (g !== sessionGen) return false
       return await sendTo(c.id, text)
     } finally {
       starting.value = false
+      startSink = null
     }
+  }
+
+  // discardConversation deletes a conversation this client has just
+  // created and will not use (no confirmation; a failure leaves it listed).
+  const discardConversation = async (id: string): Promise<void> => {
+    const s = session()
+    if (!s) return
+    try {
+      await s.client.deleteConversation(id, s.signal)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) return
+    }
+    if (bound === s) dropConversation(id, true)
   }
 
   const titleProblem = (s: SessionHandle, p: TextProblem): string => {
@@ -760,8 +829,47 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
     return agent.subscribe(onEvent)
   }
 
-  // reset forgets everything, drafts too: a later session may be another
-  // user's.
+  // Drafts belong to the user, not to the session: a hidden Files panel or
+  // a navigation ends the session without a change of user. reset puts them
+  // aside (held) with the user they were typed by, and the next session's
+  // status gives them back for the same user (what was typed meanwhile
+  // wins) or drops them for another. Without a known user or a sign-in they
+  // are dropped at once.
+  let owner: string | null = null // the user of the session's status
+  let held: { owner: string; drafts: Record<string, string>; landing: string } | null = null
+  watch(
+    () => agent.status,
+    (st) => {
+      const id = st?.user?.id
+      if (!id) return
+      const h = held
+      held = null
+      if (h && h.owner === id) {
+        for (const [k, v] of Object.entries(h.drafts)) if (!(k in draftByConversation)) draftByConversation[k] = v
+        if (landingDraft.value === '') landingDraft.value = h.landing
+      } else if (owner !== null && owner !== id) {
+        // another user in the same tab: nothing typed before is theirs
+        for (const k of Object.keys(draftByConversation)) delete draftByConversation[k]
+        landingDraft.value = ''
+      }
+      owner = id
+    },
+    { immediate: true }
+  )
+  const holdDrafts = () => {
+    const signedIn = bound !== null && bound.platform.getToken() !== undefined
+    const drafts = { ...draftByConversation }
+    const landing = landingDraft.value
+    held =
+      owner !== null && signedIn && (Object.keys(drafts).length > 0 || landing !== '')
+        ? { owner, drafts, landing }
+        : null
+    owner = null
+    for (const k of Object.keys(draftByConversation)) delete draftByConversation[k]
+    landingDraft.value = ''
+  }
+
+  // reset forgets everything; the drafts are held for the same user (above).
   const reset = () => {
     sessionGen++
     threadGen++
@@ -782,8 +890,7 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
     blockedUntil.value = 0
     needsEnrol.value = false
     actionError.value = null
-    for (const k of Object.keys(draftByConversation)) delete draftByConversation[k]
-    landingDraft.value = ''
+    holdDrafts()
     landingError.value = null
     starting.value = false
     for (const k of Object.keys(notices)) delete notices[k]
@@ -834,6 +941,7 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
     closeConversation,
     createConversation,
     startConversation,
+    discardConversation,
     checkSend,
     titleError,
     rename,

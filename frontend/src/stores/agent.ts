@@ -548,6 +548,23 @@ export const useAgentStore = defineStore('ocis-agent', () => {
     void tell({ type: 'reset' })
   }
 
+  // hold starts the session (or joins the running one) for a part of the UI
+  // that needs it, such as the app's layout and the Files sidebar panel, and
+  // returns its release: the session ends with the last release, so the
+  // holders share one event stream. A release counts once.
+  let holders = 0
+  const hold = (opts: StartOptions): (() => void) => {
+    holders++
+    start(opts)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      holders = Math.max(0, holders - 1)
+      if (holders === 0) stop()
+    }
+  }
+
   const active = (): Session => {
     if (!session) throw new ApiError(0, 'unavailable')
     return session
@@ -739,6 +756,7 @@ export const useAgentStore = defineStore('ocis-agent', () => {
     subscribe,
     session: currentSession,
     start,
-    stop
+    stop,
+    hold
   }
 })

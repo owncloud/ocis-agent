@@ -52,8 +52,9 @@
   }
 }
 
-/* tokens */
-.agent-layout {
+/* tokens (the app's frame and the Files sidebar panel) */
+.agent-layout,
+.agent-files {
   --agent-space-1: var(--oc-space-xsmall, 4px);
   --agent-space-2: var(--oc-space-small, 8px);
   --agent-space-3: calc(var(--oc-space-small, 8px) * 1.5);
@@ -290,7 +291,8 @@
 .agent-dots > i:nth-child(3) { animation-delay: 0.3s; }
 @keyframes agent-dot { 0%, 70%, 100% { opacity: 0.25; transform: none; } 35% { opacity: 0.9; transform: translateY(-2px); } }
 @media (prefers-reduced-motion: reduce) { .agent-dots > i { animation: none; opacity: 0.6; } }
-.agent-layout :is(a, button, summary, [tabindex]):focus-visible {
+.agent-layout :is(a, button, summary, [tabindex]):focus-visible,
+.agent-files :is(a, button, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--oc-color-swatch-primary-default) !important;
   outline-offset: 2px;
 }

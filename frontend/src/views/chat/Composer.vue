@@ -1,5 +1,5 @@
 <template>
-  <div class="agent-composer">
+  <div ref="root" class="agent-composer">
     <div class="agent-composer-box">
     <oc-textarea
       ref="input"
@@ -42,7 +42,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useGettext } from 'vue3-gettext'
 import { MAX_MESSAGE_BYTES, byteLength } from '../../util/chatText'
 import type { SendError } from '../../stores/chat'
@@ -57,10 +57,15 @@ const props = withDefaults(
     disabled?: boolean
     hint?: string
     error?: SendError | null
+    // attributes for the textarea itself (an autocomplete's combobox role
+    // and states); undefined removes one
+    inputAttrs?: Record<string, string | undefined>
   }>(),
-  { sending: false, disabled: false, hint: '', error: null }
+  { sending: false, disabled: false, hint: '', error: null, inputAttrs: undefined }
 )
-const emit = defineEmits<{ 'update:modelValue': [string]; send: [] }>()
+// keydown goes to the parent first: a key it handles (preventDefault) is
+// not a send
+const emit = defineEmits<{ 'update:modelValue': [string]; send: []; keydown: [KeyboardEvent] }>()
 const { $gettext, interpolate } = useGettext()
 
 // the count shows from this many bytes on
@@ -84,6 +89,8 @@ const trySend = () => {
 }
 
 const onKeydown = (e: KeyboardEvent) => {
+  emit('keydown', e)
+  if (e.defaultPrevented) return
   // an Enter that commits an IME composition is not a send (Safari sends
   // it with isComposing false but keyCode 229)
   if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return
@@ -91,6 +98,25 @@ const onKeydown = (e: KeyboardEvent) => {
   e.preventDefault()
   trySend()
 }
+
+// inputAttrs are set on the textarea element (the design system's textarea
+// would also put attributes on its wrapper)
+const root = ref<HTMLElement | null>(null)
+let applied: string[] = []
+const applyAttrs = () => {
+  const ta = root.value?.querySelector('textarea')
+  if (!ta) return
+  const next = props.inputAttrs ?? {}
+  for (const k of applied) if (next[k] === undefined) ta.removeAttribute(k)
+  applied = []
+  for (const [k, v] of Object.entries(next)) {
+    if (v === undefined) continue
+    ta.setAttribute(k, v)
+    applied.push(k)
+  }
+}
+onMounted(applyAttrs)
+watch(() => props.inputAttrs, applyAttrs, { deep: true, flush: 'post' })
 
 const input = ref<{ focus: () => void } | null>(null)
 defineExpose({ focus: () => input.value?.focus() })
