@@ -55,6 +55,10 @@
               <TextBlock v-if="c.title" :text="c.title" wrap="nowrap" />
               <span v-else class="agent-conv-untitled" v-text="$gettext('New conversation')" />
             </span>
+            <span v-if="aboutOf(c)" class="agent-conv-about">
+              <oc-icon :name="c.context?.[0]?.type === ('folder' satisfies ContextItemType) ? 'folder' : 'file'" size="small" />
+              <TextBlock :text="aboutOf(c)" wrap="nowrap" />
+            </span>
             <time
               v-if="c.updated_at"
               class="agent-conv-time"
@@ -109,7 +113,8 @@ import { useChatStore } from '../../stores/chat'
 import { useAgentStore } from '../../stores/agent'
 import { formatTime } from '../../util/format'
 import { visibleText } from '../../util/visibleText'
-import type { Conversation } from '../../api/types'
+import { contextLabel } from '../../util/skills'
+import type { ContextItemType, Conversation } from '../../api/types'
 
 // ConversationList lists the conversations (most recently updated first)
 // with inline rename and a confirmed delete; it emits deleted after a
@@ -117,7 +122,11 @@ import type { Conversation } from '../../api/types'
 const emit = defineEmits<{ deleted: [string] }>()
 const chat = useChatStore()
 const agent = useAgentStore()
-const { $gettext, interpolate } = useGettext()
+const { $gettext, $ngettext, interpolate } = useGettext()
+
+// aboutOf names the files a conversation from the Files sidebar is about
+// (untrusted: shown through TextBlock); '' for any other.
+const aboutOf = (c: Conversation) => contextLabel(c, $ngettext)
 
 // The error is shown once per screen: with an open conversation whose
 // messages are not shown yet, the thread pane carries it; with the list
@@ -253,6 +262,19 @@ const remove = async (id: string) => {
 }
 .agent-conv-untitled {
   color: var(--oc-color-text-muted);
+}
+.agent-conv-about {
+  display: flex;
+  align-items: center;
+  gap: var(--agent-space-1);
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--agent-font-xs);
+  color: var(--oc-color-text-muted);
+}
+.agent-conv-about svg {
+  flex: none;
+  fill: currentColor;
 }
 .agent-conv-time {
   font-size: var(--agent-font-xs);

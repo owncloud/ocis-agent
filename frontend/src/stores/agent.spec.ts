@@ -128,6 +128,27 @@ describe('useAgentStore', () => {
     expect(s.server.count('GET /status')).toBe(1)
   })
 
+  it('hold shares one session between holders and ends it with the last release', async () => {
+    const s = (current = setup())
+    const opts = { platform: s.platform, gettext, createEvents: s.events.create, timers: s.timers.timers }
+    const a = s.store.hold(opts)
+    const first = s.events.made.client
+    const b = s.store.hold(opts)
+    expect(s.events.made.client).toBe(first) // one event stream
+    await flush()
+    a()
+    a() // a second release of the same hold counts once
+    expect(s.store.session()).not.toBeNull()
+    expect(first?.stop).not.toHaveBeenCalled()
+    b()
+    expect(s.store.session()).toBeNull()
+    expect(first?.stop).toHaveBeenCalledTimes(1)
+    // a new hold starts a new session
+    const c = s.store.hold(opts)
+    expect(s.store.session()).not.toBeNull()
+    c()
+  })
+
   it('reuses a refresh that is already in flight', async () => {
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))

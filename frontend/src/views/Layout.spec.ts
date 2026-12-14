@@ -90,10 +90,10 @@ describe('Layout', () => {
     const w = mountLayout(serve(() => json(statusOf())))
     await flushPromises()
     const store = useAgentStore()
-    const stop = vi.spyOn(store, 'stop')
+    expect(store.session()).not.toBeNull()
     w.unmount()
     wrapper = undefined
-    expect(stop).toHaveBeenCalledTimes(1)
+    expect(store.session()).toBeNull()
     const status: Status | null = store.status
     expect(status).toBeNull() // nothing stale for the next mount
   })

@@ -10,14 +10,17 @@ export class ApiError extends Error {
   // before an answer, or a gateway answered instead of the sidecar). An
   // error the sidecar answered, even a 502 or 503, is never one.
   readonly transport: boolean
+  // index: the 0-based selection item a bad_context error refers to
+  readonly index?: number
 
-  constructor(status: number, code: string, retryAfter?: number, transport = false) {
+  constructor(status: number, code: string, retryAfter?: number, transport = false, index?: number) {
     super(`ocis-agent api: ${code} (${status})`)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.transport = transport
     if (retryAfter !== undefined) this.retryAfter = retryAfter
+    if (index !== undefined) this.index = index
   }
 }
 

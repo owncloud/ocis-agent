@@ -3,6 +3,7 @@ import { flushPromises } from '@vue/test-utils'
 import { apiErr, gatewayErr, approvalOf, json, statusOf } from '../test/fixtures'
 import { useAgentStore } from './agent'
 import { fakeServer, startStore, type Handler } from '../test/server'
+import { makePlatform } from '../test/platform'
 import {
   answer,
   chatHandler,
@@ -726,18 +727,76 @@ describe('useChatStore', () => {
     expect(server.calls.length).toBe(n)
   })
 
-  it('forgets everything when the session ends, drafts too', async () => {
+  it('forgets everything when the session ends, and hides the drafts', async () => {
     const st = chatState({ conversations: [conversationOf('c1')], messages: { c1: [messageOf('m1')] } })
     const { chat, store } = await setup(st)
     await chat.loadConversations()
     await chat.openConversation('c1')
     chat.draftByConversation.c1 = 'secret plan'
+    chat.landingDraft = 'a question'
     store.stop()
     expect(chat.conversations).toEqual([])
     expect(chat.current).toBeNull()
     expect(chat.messages).toEqual([])
     expect(chat.draftByConversation).toEqual({})
+    expect(chat.landingDraft).toBe('')
     expect(chat.sendError).toBeNull()
+  })
+
+  // a hidden Files panel or a navigation ends the session without a change
+  // of user: the next session of the same user gets the drafts back
+  const restart = async (store: ReturnType<typeof useAgentStore>, user: string) => {
+    const server = fakeServer((c) =>
+      c.path === '/status' ? json(statusOf({ user: { id: user, name: 'X', login: 'x' } })) : chatHandler(chatState())(c)
+    )
+    const p = makePlatform({ fetch: server.fetch as unknown as typeof fetch })
+    store.start({ platform: p, gettext: (s) => s, createEvents: () => ({ start() {}, stop() {} }) })
+    await flushPromises()
+  }
+
+  it('gives the drafts back to the next session of the same user', async () => {
+    const { chat, store } = await setup()
+    await flushPromises()
+    chat.draftByConversation.c1 = 'secret plan'
+    chat.landingDraft = 'a question'
+    store.stop()
+    await restart(store, 'u1')
+    expect(chat.draftByConversation).toEqual({ c1: 'secret plan' })
+    expect(chat.landingDraft).toBe('a question')
+  })
+
+  it('keeps what was typed meanwhile over a draft given back', async () => {
+    const { chat, store } = await setup()
+    await flushPromises()
+    chat.draftByConversation.c1 = 'old'
+    store.stop()
+    chat.draftByConversation.c1 = 'new'
+    await restart(store, 'u1')
+    expect(chat.draftByConversation.c1).toBe('new')
+  })
+
+  it('drops the drafts when the next session is another user’s', async () => {
+    const { chat, store } = await setup()
+    await flushPromises()
+    chat.draftByConversation.c1 = 'secret plan'
+    chat.landingDraft = 'a question'
+    store.stop()
+    await restart(store, 'u2')
+    expect(chat.draftByConversation).toEqual({})
+    expect(chat.landingDraft).toBe('')
+    store.stop()
+    await restart(store, 'u1')
+    expect(chat.draftByConversation).toEqual({}) // dropped for good
+  })
+
+  it('drops the drafts when the session ends signed out', async () => {
+    const { chat, store, platform } = await setup()
+    await flushPromises()
+    chat.draftByConversation.c1 = 'secret plan'
+    platform.getToken.mockReturnValue(undefined)
+    store.stop()
+    await restart(store, 'u1')
+    expect(chat.draftByConversation).toEqual({})
   })
 
   describe('startConversation', () => {
@@ -760,6 +819,78 @@ describe('useChatStore', () => {
       expect(chat.starting).toBe(false)
       expect(chat.current).toBe('c100')
       expect(chat.thread.map((m) => m.content)).toEqual(['Hello'])
+    })
+
+    it('creates the conversation about a selection, and leaves the landing alone', async () => {
+      const st = chatState()
+      const { chat, server } = await setup(st)
+      chat.landingDraft = 'landing text'
+      const go = (id: string) => void chat.openConversation(id)
+      const context = [{ path: '/Downloads', name: 'Downloads' }]
+      expect(await chat.startConversation('/tidy', go, { context })).toBe(true)
+      const create = server.calls.find((c) => c.method === 'POST' && c.path === '/conversations')
+      expect(create?.body).toEqual({ context: [{ path: '/Downloads' }] })
+      expect(chat.landingDraft).toBe('landing text')
+      expect(chat.current).toBe('c100')
+      expect(chat.currentConversation?.context?.[0].name).toBe('Downloads')
+      expect(chat.thread.map((m) => m.content)).toEqual(['/tidy'])
+    })
+
+    it('sends nothing when the screen declines to open the new conversation', async () => {
+      const st = chatState()
+      const { chat, server } = await setup(st)
+      const context = [{ path: '/D', name: 'D' }]
+      let seen: unknown
+      expect(
+        await chat.startConversation(
+          'hi',
+          (_id, c) => {
+            seen = c.context?.map((i) => i.file_id)
+            return false
+          },
+          { context }
+        )
+      ).toBe(false)
+      expect(seen).toEqual(['f/D'])
+      expect(server.calls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/conversations'])
+      expect(chat.draftByConversation['c100']).toBe('hi')
+      expect(chat.starting).toBe(false)
+    })
+
+    it('discards a conversation without asking', async () => {
+      const st = chatState({ conversations: [conversationOf('c1')], messages: { c1: [] } })
+      const { chat, server, platform } = await setup(st)
+      await chat.loadConversations()
+      chat.draftByConversation['c1'] = 'x'
+      await chat.discardConversation('c1')
+      expect(server.calls.some((c) => c.method === 'DELETE' && c.path === '/conversations/c1')).toBe(true)
+      expect(platform.confirm).not.toHaveBeenCalled()
+      expect(chat.conversations).toEqual([])
+      expect(chat.draftByConversation['c1']).toBeUndefined()
+    })
+
+    it('names the refused item of a bad selection', async () => {
+      const st = chatState()
+      const { chat } = await setup(st, (c) =>
+        c.method === 'POST' && c.path === '/conversations'
+          ? json({ error: { code: 'bad_context', message: 'x', index: 1 } }, 400)
+          : undefined
+      )
+      const go = vi.fn()
+      const context = [
+        { path: '/a.pdf', name: 'a.pdf' },
+        { path: '/b.pdf', name: "b\u202e$&.pdf" }
+      ]
+      const errors: { code: string; message: string }[] = []
+      chat.landingError = { code: 'x', message: 'the landing’s own' }
+      expect(await chat.startConversation('hi', go, { context, onError: (e) => errors.push(e) })).toBe(false)
+      expect(go).not.toHaveBeenCalled()
+      expect(chat.landingError?.message).toBe('the landing’s own') // never touched by a context send
+      expect(errors).toHaveLength(1)
+      expect(errors[0].code).toBe('bad_context')
+      expect(errors[0].message).not.toContain('\u202e')
+      expect(errors[0].message).toMatch(/moved or deleted/)
+      expect(errors[0].message).toContain('$&.pdf') // not a replacement pattern
     })
 
     it('creates one conversation for a double submit', async () => {

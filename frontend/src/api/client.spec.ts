@@ -108,6 +108,28 @@ describe('createClient: request shape per method', () => {
     ['listConversations', (c) => c.listConversations({ cursor: ID }), 'GET', `/conversations?cursor=${ID}`, undefined],
     ['createConversation', (c) => c.createConversation(), 'POST', '/conversations', {}],
     ['createConversation titled', (c) => c.createConversation('Hi'), 'POST', '/conversations', { title: 'Hi' }],
+    [
+      'listConversations by item',
+      (c) => c.listConversations({ fileId: 's$p!f1', limit: 20 }),
+      'GET',
+      '/conversations?file_id=s%24p%21f1&limit=20',
+      undefined
+    ],
+    [
+      'createConversationAbout',
+      (c) => c.createConversationAbout(['/Downloads', '/a b.pdf']),
+      'POST',
+      '/conversations',
+      { context: [{ path: '/Downloads' }, { path: '/a b.pdf' }] }
+    ],
+    [
+      'createConversationAbout titled',
+      (c) => c.createConversationAbout(['/x'], 'T'),
+      'POST',
+      '/conversations',
+      { title: 'T', context: [{ path: '/x' }] }
+    ],
+    ['listSkills', (c) => c.listSkills(), 'GET', '/skills', undefined],
     ['renameConversation', (c) => c.renameConversation(ID, ''), 'PUT', `/conversations/${ID}`, { title: '' }],
     ['deleteConversation', (c) => c.deleteConversation(ID), 'DELETE', `/conversations/${ID}`, undefined],
     [
@@ -295,6 +317,19 @@ describe('createClient: path and query encoding', () => {
     for (const p of bad) {
       const e = (await caught(client.listApprovals(p as never))) as ApiError
       expect(e.code, JSON.stringify(p)).toBe('invalid_request')
+    }
+    expect(platform.fetch).not.toHaveBeenCalled()
+  })
+
+  it('refuses a bad file id or selection without a request', async () => {
+    const { client, platform } = setup()
+    for (const fileId of ['a b', 'x'.repeat(513), 'a\u0000', 'é', 3]) {
+      const e = (await caught(client.listConversations({ fileId } as never))) as ApiError
+      expect(e.code, JSON.stringify(fileId)).toBe('invalid_request')
+    }
+    for (const paths of [[], Array.from({ length: 21 }, (_, i) => '/f' + i), [3], 'x']) {
+      const e = (await caught(client.createConversationAbout(paths as never))) as ApiError
+      expect(e.code, JSON.stringify(paths)).toBe('invalid_request')
     }
     expect(platform.fetch).not.toHaveBeenCalled()
   })
@@ -487,6 +522,23 @@ describe('createClient: responses and errors', () => {
   it('returns undefined for 204', async () => {
     const { client } = setup([new Response(null, { status: 204 })])
     await expect(client.unenrol(false)).resolves.toBeUndefined()
+  })
+
+  it('keeps the item index of a bad_context error, and only that', async () => {
+    const withIndex = (code: string, index: unknown) =>
+      json(400, { error: { code, message: 'm', request_id: 'r', index } })
+    const { client } = setup([
+      withIndex('bad_context', 2),
+      withIndex('bad_context', -1),
+      withIndex('bad_context', '1'),
+      withIndex('invalid_request', 1)
+    ])
+    const a = (await caught(client.createConversationAbout(['/a']))) as ApiError
+    expect([a.code, a.index]).toEqual(['bad_context', 2])
+    for (let i = 0; i < 3; i++) {
+      const e = (await caught(client.createConversationAbout(['/a']))) as ApiError
+      expect(e.index).toBeUndefined()
+    }
   })
 
   it('maps a JSON error body to status and code', async () => {

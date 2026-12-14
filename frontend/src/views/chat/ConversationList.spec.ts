@@ -4,7 +4,7 @@ import ConversationList from './ConversationList.vue'
 import { PLATFORM_KEY } from '../../platform'
 import { apiErr } from '../../test/fixtures'
 import { fakeServer, startStore, type Handler } from '../../test/server'
-import { chatHandler, chatState, conversationOf, type ChatState } from '../../test/chat'
+import { chatHandler, chatState, contextItemOf, conversationOf, type ChatState } from '../../test/chat'
 import { useChatStore } from '../../stores/chat'
 
 let wrapper: VueWrapper | undefined
@@ -32,6 +32,26 @@ const setup = async (st: ChatState, extra?: Handler) => {
 const button = (w: VueWrapper, label: string) => w.findAll('button').find((b) => b.text() === label)
 
 describe('ConversationList', () => {
+  it('labels a conversation about files with the first item’s name', async () => {
+    const { w } = await setup(
+      chatState({
+        conversations: [
+          conversationOf('c1', { title: '/tidy', context: [contextItemOf('/Downloads')] }),
+          conversationOf('c2', { context: [contextItemOf('/a\u202e.pdf'), contextItemOf('/b.pdf'), contextItemOf('/c.pdf')] }),
+          conversationOf('c3', { context: [] }),
+          conversationOf('c4')
+        ]
+      })
+    )
+    const labels = w.findAll('.agent-conv').map((c) => c.find('.agent-conv-about'))
+    expect(labels[0].text()).toBe('Downloads')
+    expect(labels[0].find('[data-icon="folder"]').exists()).toBe(true)
+    expect(labels[1].text()).toBe('a\\u{202E}.pdf +2')
+    expect(labels[1].html()).not.toContain('\u202e')
+    expect(labels[2].exists()).toBe(false)
+    expect(labels[3].exists()).toBe(false)
+  })
+
   it('lists titles as text, with a fallback for an empty title, and links each', async () => {
     const { w } = await setup(
       chatState({

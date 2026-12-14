@@ -72,8 +72,15 @@ const retry = () => {
   void store.retryNow() // one status read, with the delays restarted during an outage
 }
 
-onMounted(() => store.start({ platform, gettext: $gettext }))
-onBeforeUnmount(() => store.stop())
+// the session is shared with the Files sidebar panel (one event stream)
+let release: (() => void) | null = null
+onMounted(() => {
+  release = store.hold({ platform, gettext: $gettext })
+})
+onBeforeUnmount(() => {
+  release?.()
+  release = null
+})
 </script>
 
 <style>
