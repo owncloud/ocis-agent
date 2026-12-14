@@ -51,9 +51,12 @@ describe('buildRoutes', () => {
     expect(byName('chat-conversation').props).toBe(true)
     expect(byName('tasks-job').props).toBe(true)
     const approvalsProps = byName('approvals').props as (r: unknown) => unknown
-    expect(approvalsProps({ query: { job: 'j1' } })).toEqual({ job: 'j1' })
-    expect(approvalsProps({ query: {} })).toEqual({ job: undefined })
-    expect(approvalsProps({ query: { job: ['a', 'b'] } })).toEqual({ job: undefined })
+    expect(approvalsProps({ query: { job: 'j1' } })).toEqual({ job: 'j1', approval: undefined })
+    expect(approvalsProps({ query: {} })).toEqual({ job: undefined, approval: undefined })
+    expect(approvalsProps({ query: { job: ['a', 'b'] } })).toEqual({ job: undefined, approval: undefined })
+    // ?approval=<id> focuses that approval (the sidebar card's "Review…")
+    expect(approvalsProps({ query: { approval: 'a1' } })).toEqual({ job: undefined, approval: 'a1' })
+    expect(approvalsProps({ query: { approval: ['a', 'b'] } })).toEqual({ job: undefined, approval: undefined })
   })
 
   it('passes the memory file name joined from its segments', () => {

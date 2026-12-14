@@ -52,6 +52,7 @@ export interface JobsState {
   steps: Record<string, Step[]>
   answers: Record<string, string>
   approvals: Record<string, Approval[]> // pending approvals per job
+  results?: Record<string, Approval[]> // every approval per job (state=all)
   cancel?: Response // the response of every cancel while set
 }
 
@@ -98,6 +99,9 @@ export const jobsHandler =
       if (ENDED.includes(st.jobs[i].state)) return apiErr(409, 'conflict')
       st.jobs[i] = { ...st.jobs[i], state: 'cancelled', updated_at: '2026-01-01T12:00:00Z', ended_at: '2026-01-01T12:00:00Z' }
       return json(st.jobs[i])
+    }
+    if (c.method === 'GET' && c.path === '/approvals' && c.query.has('job_id') && c.query.get('state') === 'all') {
+      return json({ approvals: st.results?.[c.query.get('job_id')!] ?? [], next_cursor: null })
     }
     if (c.method === 'GET' && c.path === '/approvals' && c.query.has('job_id')) {
       return json({ approvals: st.approvals[c.query.get('job_id')!] ?? [], next_cursor: null })

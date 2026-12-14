@@ -54,6 +54,16 @@
           <div class="agent-job-detail-answer"><MarkdownBlock :text="detail.answer" /></div>
         </section>
 
+        <section v-if="results || jobs.detailResultsCapped" class="agent-job-detail-results" aria-labelledby="agent-job-results-h">
+          <h3 id="agent-job-results-h" class="agent-card-title" v-text="$gettext('Results of actions')" />
+          <ApprovalCard v-for="a in results ?? []" :key="a.id" :approval="a" />
+          <p
+            v-if="jobs.detailResultsCapped"
+            class="agent-job-detail-results-more agent-notice"
+            v-text="$gettext('More results not shown.')"
+          />
+        </section>
+
         <section class="agent-job-detail-steps" aria-labelledby="agent-job-steps-h">
           <h3 id="agent-job-steps-h" class="agent-card-title" v-text="$gettext('Steps')" />
           <p v-if="steps.length === 0" class="agent-job-detail-nosteps" v-text="$gettext('No steps yet.')" />
@@ -157,6 +167,7 @@ import { useGettext } from 'vue3-gettext'
 import TextBlock from '../../components/TextBlock.vue'
 import MarkdownBlock from '../../components/MarkdownBlock.vue'
 import InlineApprovals from '../approvals/InlineApprovals.vue'
+import ApprovalCard from '../approvals/ApprovalCard.vue'
 import EmptyState from '../../components/state/EmptyState.vue'
 import ErrorState from '../../components/state/ErrorState.vue'
 import LoadingState from '../../components/state/LoadingState.vue'
@@ -184,6 +195,8 @@ const detail = computed(() => jobs.detail)
 const job = computed(() => jobs.detail)
 const steps = computed(() => jobs.detail?.steps ?? [])
 const approvals = computed(() => jobs.detailApprovals)
+// results: the decided actions whose outcome lists items (a reorganization)
+const results = computed(() => jobs.detailResults)
 
 const state = computed(() => stateLabel(String(job.value?.state ?? ''), $gettext))
 const tone = computed(() => stateTone(String(job.value?.state ?? '')))
@@ -264,6 +277,7 @@ const tokensText = (i: number, o: number) =>
   margin: 0;
 }
 .agent-job-detail-approvals,
+.agent-job-detail-results,
 .agent-job-detail-steps {
   display: flex;
   flex-direction: column;

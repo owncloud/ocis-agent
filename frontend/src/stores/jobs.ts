@@ -4,11 +4,17 @@ import { useAgentStore, type SessionHandle, type StoreEvent } from './agent'
 import { ApiError, describeError, isAbortError } from '../api/errors'
 import { coalesce } from '../util/coalesce'
 import { byId, listOf, mergeHead } from '../util/lists'
-import type { Approval, Job, JobDetail, JobState, TriggerKind } from '../api/types'
+import type { Approval, ApprovalState, Job, JobDetail, JobState, Step, TriggerKind } from '../api/types'
 
 // Page sizes (the server caps job pages at 200, approval pages at 100).
 export const JOB_PAGE = 50
 export const JOB_APPROVALS_LIMIT = 20
+export const JOB_RESULTS_LIMIT = 100
+export const JOB_RESULTS_MAX_PAGES = 10
+// A failed read of the outcomes waits this long before the next try,
+// doubling up to RESULTS_RETRY_MAX_MS.
+export const RESULTS_RETRY_MS = 5_000
+export const RESULTS_RETRY_MAX_MS = 60_000
 
 // The list filters: every job state the API filters by (one per request),
 // after '' for all of them.
@@ -62,6 +68,24 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
   const detailError = ref<string | null>(null)
   const detailMissing = ref(false)
   const detailApprovals = shallowRef<DetailApprovals | null>(null)
+  // detailResults: the open job's decided approvals whose outcome lists
+  // item records (files.reorganize), read only when it has action steps
+  // and again only when those change; null when there are none.
+  const detailResults = shallowRef<Approval[] | null>(null)
+  // detailResultsCapped: the last read stopped at JOB_RESULTS_MAX_PAGES, so
+  // more outcomes may exist than are shown
+  const detailResultsCapped = ref(false)
+  let resultsKey = ''
+  // after a failed read the next one waits until resultsRetryAt
+  let resultsRetryAt = 0
+  let resultsBackoff = RESULTS_RETRY_MS
+  // resultsGen grows whenever the outcomes may have changed (an activity
+  // change, a new job): an answer of an older read is dropped
+  let resultsGen = 0
+  // resultsMutable: the last read saw an approval of the job whose state can
+  // still change (pending, approved, executing, or an uncertain outcome not
+  // yet acknowledged), so an activity change may concern it
+  let resultsMutable = false
 
   const cancelling = ref(false)
   const actionError = ref<string | null>(null)
@@ -200,6 +224,12 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     detailError.value = null
     detailMissing.value = false
     detailApprovals.value = null
+    detailResults.value = null
+    detailResultsCapped.value = false
+    resultsKey = ''
+    resultsMutable = false
+    resultsRetryAt = 0
+    resultsBackoff = RESULTS_RETRY_MS
     actionError.value = null
   }
 
@@ -213,6 +243,67 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
       if (g !== detailGen || isAbortError(e)) return
       const prev = detailApprovals.value
       detailApprovals.value = { items: prev?.items ?? [], more: prev?.more ?? false, error: describe(s, e) }
+    }
+  }
+
+  const CHANGING: readonly string[] = [
+    'pending' satisfies ApprovalState,
+    'approved' satisfies ApprovalState,
+    'executing' satisfies ApprovalState
+  ]
+  const canChange = (a: Approval) => CHANGING.includes(a.state) || (a.needs_verification && a.acknowledged_at === null)
+
+  const hasItems = (a: Approval) =>
+    a.state !== ('pending' satisfies ApprovalState) && Array.isArray(a.outcome?.items) && a.outcome.items.length > 0
+
+  const loadResults = async (s: SessionHandle, g: number, jobId: string, steps: Step[]) => {
+    const key = steps
+      .filter((st) => typeof st.approval_id === 'string' && st.approval_id !== '')
+      .map((st) => `${st.n}:${st.approval_id}:${st.status}`)
+      .join(',')
+    if (key === '') {
+      detailResults.value = null
+      detailResultsCapped.value = false
+      resultsKey = ''
+      return
+    }
+    if (key === resultsKey || s.platform.now() < resultsRetryAt) return
+    const rg = ++resultsGen
+    try {
+      // pages may be short (the response budget), so follow the cursor, up to
+      // JOB_RESULTS_MAX_PAGES; a failed read keeps no key and is tried again
+      // on the next refresh
+      const list: Approval[] = []
+      let mutable = false
+      let capped = true
+      let cursor: string | undefined
+      for (let i = 0; i < JOB_RESULTS_MAX_PAGES; i++) {
+        const v = await s.client.listApprovals({ jobId, state: 'all', limit: JOB_RESULTS_LIMIT, cursor }, s.signal)
+        if (g !== detailGen || rg !== resultsGen) return
+        const page = listOf<Approval>(v, 'approvals')
+        const own = page.items.filter((a) => a.job_id === jobId)
+        if (own.some(canChange)) mutable = true
+        list.push(...own.filter(hasItems))
+        if (page.next === null) {
+          capped = false
+          break
+        }
+        cursor = page.next
+      }
+      detailResults.value = list.length > 0 ? list : null
+      detailResultsCapped.value = capped
+      resultsMutable = mutable
+      resultsRetryAt = 0
+      resultsBackoff = RESULTS_RETRY_MS
+      // also after a capped read, which is not repeated on every refresh (an
+      // activity change reads it again)
+      resultsKey = key
+    } catch (e) {
+      // the outcomes are an extra: a failed read keeps what was shown and is
+      // tried again on a refresh after a short backoff
+      if (g !== detailGen || rg !== resultsGen || isAbortError(e)) return
+      resultsRetryAt = s.platform.now() + resultsBackoff
+      resultsBackoff = Math.min(resultsBackoff * 2, RESULTS_RETRY_MAX_MS)
     }
   }
 
@@ -241,6 +332,9 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
         detailMissing.value = true
         detailError.value = null
         detailApprovals.value = null
+        detailResults.value = null
+        detailResultsCapped.value = false
+        resultsKey = ''
         dropJob(id)
       } else {
         detailError.value = describe(s, e)
@@ -250,8 +344,8 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     } finally {
       if (g === detailGen) detailLoading.value = false
     }
-    if (live) await loadApprovals(s, g, id)
-    else detailApprovals.value = null
+    if (!live) detailApprovals.value = null
+    await Promise.all([live ? loadApprovals(s, g, id) : undefined, loadResults(s, g, id, detail.value?.steps ?? [])])
   })
 
   // refreshDetail reads the open job again (and the pending approvals of a
@@ -341,23 +435,47 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
       reset()
       return
     }
-    if (!session()) return
+    const s = session()
+    if (!s) return
     const work: Promise<void>[] = []
+    let rereadJob = false
     if (e.type === 'refresh') {
       if (listed) work.push(listRefresh())
-      if (detailId.value !== null) work.push(detailRefresh())
+      rereadJob = detailId.value !== null
     } else if (e.kinds.includes('jobs')) {
       if (listed) work.push(listRefresh())
       // an ended job does not change any more (a missing or unread one may)
-      if (detailId.value !== null && (detail.value === null || isLiveState(detail.value.state))) {
-        work.push(detailRefresh())
-      }
+      rereadJob = detailId.value !== null && (detail.value === null || isLiveState(detail.value.state))
     } else if (e.kinds.includes('messages') && detailId.value !== null && isRunningChat(detail.value)) {
       // a running chat job's partial answer moves only the messages mark
-      work.push(detailRefresh())
+      rereadJob = true
     }
+    // an approval's state or outcome may change without a new step (settled,
+    // acknowledged): an activity change reads the outcomes again, once (a
+    // reread of the job reads them too)
+    const rereadResults =
+      e.type === 'changed' &&
+      e.kinds.includes('activity') &&
+      detailId.value !== null &&
+      (resultsMutable || isLiveState(detail.value?.state))
+    if (rereadResults) {
+      resultsKey = ''
+      resultsGen++
+    }
+    if (rereadJob) work.push(detailRefresh())
+    else if (rereadResults) work.push(resultsRefresh())
     await Promise.all(work)
   }
+
+  // resultsRefresh rereads the outcomes alone; a burst of changes shares
+  // one read in flight and at most one after it (coalesce)
+  const resultsRefresh = coalesce(async () => {
+    const s = session()
+    const id = detailId.value
+    const d = detail.value
+    if (!s || id === null || d === null || d.id !== id) return
+    await loadResults(s, detailGen, id, d.steps)
+  })
 
   // attach subscribes to the agent store's events while the tasks screen
   // is shown; it returns the function that detaches again.
@@ -393,6 +511,8 @@ export const useJobsStore = defineStore('ocis-agent-jobs', () => {
     detailError,
     detailMissing,
     detailApprovals,
+    detailResults,
+    detailResultsCapped,
     cancelling,
     actionError,
     attach,

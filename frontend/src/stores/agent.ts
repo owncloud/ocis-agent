@@ -586,9 +586,10 @@ export const useAgentStore = defineStore('ocis-agent', () => {
   }
 
   // decide sends the decision bound to the args_hash the user was shown.
-  const decide = (id: string, decision: Decision, argsHash: string): Promise<Approval> => {
+  // items approves only those items of a proposal with items.
+  const decide = (id: string, decision: Decision, argsHash: string, items?: string[]): Promise<Approval> => {
     const s = active()
-    return decided(s, [id], () => s.client.decide(id, decision, argsHash))
+    return decided(s, [id], () => s.client.decide(id, decision, argsHash, items))
   }
 
   const bulkDecide = (decision: Decision, items: DecisionItem[]): Promise<Approvals> => {

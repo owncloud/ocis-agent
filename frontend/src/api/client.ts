@@ -94,7 +94,9 @@ export interface ApiClient {
   putSettings(update: SettingsUpdate, signal?: AbortSignal): Promise<Settings>
   listApprovals(params?: ApprovalListParams, signal?: AbortSignal): Promise<ApprovalPage>
   getApproval(id: string, signal?: AbortSignal): Promise<Approval>
-  decide(id: string, decision: Decision, argsHash: string, signal?: AbortSignal): Promise<Approval>
+  // items (approve only, 1..500 ids) approves only those items of a
+  // proposal with items (files.reorganize); absent approves it whole.
+  decide(id: string, decision: Decision, argsHash: string, items?: string[], signal?: AbortSignal): Promise<Approval>
   bulkDecide(decision: Decision, items: DecisionItem[], signal?: AbortSignal): Promise<Approvals>
   // acknowledge records that the user checked the outcome of an approval
   // whose outcome is uncertain (409 not_acknowledgeable otherwise).
@@ -141,6 +143,11 @@ interface Req {
 const invalid = () => new ApiError(0, 'invalid_request')
 
 const MAX_VALUE_LEN = 512
+// The most item ids one decision may carry (the server's limit).
+const MAX_DECISION_ITEMS = 500
+// The longest item id sent, in UTF-8 bytes (the server's ids are at most 16).
+const MAX_ITEM_ID_BYTES = 64
+const utf8 = new TextEncoder()
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/
 
@@ -474,6 +481,16 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
     if (typeof v !== 'string') throw invalid()
     return v
   }
+  // itemIds is the "items" of a decision: only with an approval, 1 to
+  // MAX_DECISION_ITEMS strings ("items": [] would reject the proposal).
+  const itemIds = (d: unknown, v: unknown): { items?: string[] } => {
+    if (v === undefined) return {}
+    if (d !== 'approve' || !Array.isArray(v) || v.length === 0 || v.length > MAX_DECISION_ITEMS) throw invalid()
+    const ids = v.map(text)
+    if (ids.some((id) => id === '' || utf8.encode(id).length > MAX_ITEM_ID_BYTES)) throw invalid()
+    if (new Set(ids).size !== ids.length) throw invalid()
+    return { items: ids }
+  }
 
   return {
     getStatus: (signal) => get('/status', signal),
@@ -513,10 +530,10 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
       ),
     getApproval: async (id, signal) => get('/approvals/' + segment(id), signal),
     acknowledge: async (id, signal) => post('/approvals/' + segment(id) + '/acknowledge', {}, signal),
-    decide: async (id, d, argsHash, signal) =>
+    decide: async (id, d, argsHash, items, signal) =>
       post(
         '/approvals/' + segment(id) + '/decision',
-        { decision: decision(d), args_hash: text(argsHash) },
+        { decision: decision(d), args_hash: text(argsHash), ...itemIds(d, items) },
         signal
       ),
     bulkDecide: async (d, items, signal) => {
@@ -525,7 +542,7 @@ export const createClient = (platform: Platform, opts: ClientOptions = {}): ApiC
         '/approvals/bulk-decision',
         {
           decision: decision(d),
-          items: items.map((it) => ({ id: text(it?.id), args_hash: text(it?.args_hash) }))
+          items: items.map((it) => ({ id: text(it?.id), args_hash: text(it?.args_hash), ...itemIds(d, it?.items) }))
         },
         signal
       )

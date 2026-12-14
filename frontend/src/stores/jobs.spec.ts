@@ -276,6 +276,174 @@ describe('useJobsStore', () => {
       expect(jobs.detailApprovals).toBeNull()
     })
 
+    it('reads the item outcomes of its executed actions, only when its action steps change', async () => {
+      const done = approvalOf('r1', {
+        job_id: 'j1',
+        state: 'executed',
+        outcome: { state: 'done', summary: '', reason: '', diff: '', items: [{ id: '1', op: 'mkdir', path: '/D/X', status: 'done' }] }
+      })
+      const plain = approvalOf('a2', { job_id: 'j1', state: 'executed', outcome: { state: 'done', summary: '', reason: '', diff: '' } })
+      const st = jobsState({
+        jobs: [jobOf('j1', { state: 'succeeded' })],
+        steps: { j1: [stepOf(1), stepOf(2, { kind: 'tool', approval_id: 'r1' }), stepOf(3, { kind: 'tool', approval_id: 'a2' })] },
+        results: { j1: [done, plain, approvalOf('p3', { job_id: 'j1' })] }
+      })
+      const { jobs, server } = await setup(st)
+      await jobs.openJob('j1')
+      const reads = () => server.calls.filter((c) => c.path === '/approvals' && c.query.get('state') === 'all')
+      expect(reads()).toHaveLength(1)
+      expect(reads()[0].query.get('job_id')).toBe('j1')
+      expect(jobs.detailResults?.map((a) => a.id)).toEqual(['r1'])
+      await jobs.refreshDetail()
+      expect(reads()).toHaveLength(1)
+      st.steps.j1.push(stepOf(4, { kind: 'tool', approval_id: 'r5' }))
+      await jobs.refreshDetail()
+      expect(reads()).toHaveLength(2)
+    })
+
+    it('follows the pages of the outcomes and keeps none of an unfinished read', async () => {
+      const rec = (id: string) =>
+        approvalOf(id, {
+          job_id: 'j1',
+          state: 'executed',
+          outcome: { state: 'done', summary: '', reason: '', diff: '', items: [{ id: '1', op: 'mkdir', path: '/D/' + id, status: 'done' }] }
+        })
+      let failSecond = true
+      const st = jobsState({
+        jobs: [jobOf('j1', { state: 'succeeded' })],
+        steps: { j1: [stepOf(1, { kind: 'tool', approval_id: 'r1' })] }
+      })
+      const { jobs, server, platform } = await setup(st, (c) => {
+        if (c.path !== '/approvals' || c.query.get('state') !== 'all') return undefined
+        // a short first page within the response budget still has a cursor
+        if (!c.query.has('cursor')) return json({ approvals: [rec('r1')], next_cursor: 'c1' })
+        if (failSecond) return apiErr(503, 'unavailable')
+        return json({ approvals: [rec('r2')], next_cursor: null })
+      })
+      await jobs.openJob('j1')
+      const reads = () => server.calls.filter((c) => c.path === '/approvals' && c.query.get('state') === 'all')
+      expect(reads()).toHaveLength(2)
+      expect(jobs.detailResults).toBeNull()
+      failSecond = false
+      // a failed read waits a short backoff before the next try
+      await jobs.refreshDetail()
+      expect(reads()).toHaveLength(2)
+      platform.now.mockReturnValue(Date.UTC(2026, 0, 1, 12, 0, 4))
+      await jobs.refreshDetail()
+      expect(reads()).toHaveLength(2)
+      platform.now.mockReturnValue(Date.UTC(2026, 0, 1, 12, 0, 5))
+      await jobs.refreshDetail()
+      expect(reads()).toHaveLength(4)
+      expect(jobs.detailResultsCapped).toBe(false)
+      expect(reads()[3].query.get('cursor')).toBe('c1')
+      expect(jobs.detailResults?.map((a) => a.id)).toEqual(['r1', 'r2'])
+      await jobs.refreshDetail()
+      expect(reads()).toHaveLength(4)
+    })
+
+    it('reads a capped list of outcomes once, and again on an activity change', async () => {
+      const st = jobsState({
+        jobs: [jobOf('j1', { state: 'succeeded' })],
+        steps: { j1: [stepOf(1, { kind: 'tool', approval_id: 'r1' })] }
+      })
+      let n = 0
+      // one approval still runs: an activity change may concern it
+      const running = approvalOf('ex', { job_id: 'j1', state: 'executing' })
+      const { jobs, server, events } = await setup(st, (c) =>
+        c.path === '/approvals' && c.query.get('state') === 'all' ? json({ approvals: [running], next_cursor: 'c' + ++n }) : undefined
+      )
+      await jobs.openJob('j1')
+      const reads = () => server.calls.filter((c) => c.path === '/approvals' && c.query.get('state') === 'all').length
+      expect(reads()).toBe(10)
+      expect(jobs.detailResultsCapped).toBe(true)
+      await jobs.refreshDetail()
+      expect(reads()).toBe(10)
+      // an approval's state or outcome changed (acknowledged, settled)
+      await events().onChanged(['activity'])
+      await flushPromises()
+      expect(reads()).toBe(20)
+    })
+
+    it('reads the outcomes once for an event that also rereads the job', async () => {
+      const st = jobsState({
+        jobs: [jobOf('j1', { state: 'running' })],
+        steps: { j1: [stepOf(1, { kind: 'tool', approval_id: 'r1' })] }
+      })
+      const { jobs, server, events } = await setup(st)
+      await jobs.openJob('j1')
+      const reads = () => server.calls.filter((c) => c.path === '/approvals' && c.query.get('state') === 'all').length
+      expect(reads()).toBe(1)
+      await events().onChanged(['jobs', 'activity'])
+      await flushPromises()
+      expect(reads()).toBe(2)
+    })
+
+    it('drops the answer of a read that an activity change overtook', async () => {
+      const rec = (id: string) =>
+        approvalOf(id, {
+          job_id: 'j1',
+          state: 'unknown',
+          needs_verification: true,
+          outcome: { state: 'unknown', summary: '', reason: '', diff: '', items: [{ id: '1', op: 'mkdir', path: '/D', status: 'unknown' }] }
+        })
+      const st = jobsState({
+        jobs: [jobOf('j1', { state: 'succeeded' })],
+        steps: { j1: [stepOf(1, { kind: 'tool', approval_id: 'r1' })] }
+      })
+      const releases: Array<() => void> = []
+      let next = 'initial'
+      const { jobs, events } = await setup(st, (c) => {
+        if (c.path !== '/approvals' || c.query.get('state') !== 'all') return undefined
+        const id = next
+        if (id === 'initial') return json({ approvals: [rec(id)], next_cursor: null })
+        return new Promise<Response>((r) => releases.push(() => r(json({ approvals: [rec(id)], next_cursor: null }))))
+      })
+      await jobs.openJob('j1')
+      expect(jobs.detailResults?.map((a) => a.id)).toEqual(['initial'])
+      next = 'old'
+      const first = events().onChanged(['activity'])
+      await flushPromises()
+      // a second change while the first read is out: the first answer is stale
+      next = 'new'
+      const second = events().onChanged(['activity'])
+      await flushPromises()
+      releases[0]()
+      await flushPromises()
+      expect(jobs.detailResults?.map((a) => a.id)).toEqual(['initial'])
+      releases[1]()
+      await Promise.all([first, second])
+      await flushPromises()
+      expect(jobs.detailResults?.map((a) => a.id)).toEqual(['new'])
+    })
+
+    it('ignores an activity change when nothing of an ended job can change any more', async () => {
+      const settled = approvalOf('r1', {
+        job_id: 'j1',
+        state: 'executed',
+        outcome: { state: 'done', summary: '', reason: '', diff: '', items: [{ id: '1', op: 'mkdir', path: '/D', status: 'done' }] }
+      })
+      const st = jobsState({
+        jobs: [jobOf('j1', { state: 'succeeded' })],
+        steps: { j1: [stepOf(1, { kind: 'tool', approval_id: 'r1' })] },
+        results: { j1: [settled] }
+      })
+      const { jobs, server, events } = await setup(st)
+      await jobs.openJob('j1')
+      const reads = () => server.calls.filter((c) => c.path === '/approvals' && c.query.get('state') === 'all').length
+      expect(reads()).toBe(1)
+      await events().onChanged(['activity'])
+      await events().onChanged(['activity'])
+      await flushPromises()
+      expect(reads()).toBe(1)
+    })
+
+    it('reads no outcomes for a job without action steps', async () => {
+      const { jobs, server } = await setup(jobsState({ jobs: [jobOf('j1', { state: 'succeeded' })], steps: { j1: [stepOf(1)] } }))
+      await jobs.openJob('j1')
+      expect(server.calls.some((c) => c.path === '/approvals' && c.query.get('state') === 'all')).toBe(false)
+      expect(jobs.detailResults).toBeNull()
+    })
+
     it('marks a job that does not exist as missing', async () => {
       const { jobs } = await setup()
       await jobs.openJob('nope')

@@ -5,6 +5,7 @@ import { PLATFORM_KEY } from '../../platform'
 import { apiErr, approvalOf, json } from '../../test/fixtures'
 import { fakeServer, startStore, type Handler } from '../../test/server'
 import type { Approval } from '../../api/types'
+import { reorgApprovalOf, reorgArgs, selectIn } from '../../test/reorg'
 
 let wrapper: VueWrapper | undefined
 afterEach(() => {
@@ -226,5 +227,49 @@ describe('InlineApprovals', () => {
     await w.setProps({ items: [a] })
     expect(w.find('.agent-inline-decided').exists()).toBe(false)
     expect(w.find('.agent-card').exists()).toBe(true)
+  })
+
+  describe('a reorganization', () => {
+    it('shows the compact proposal with counts and a link to review it in full', async () => {
+      const args = reorgArgs()
+      args.items = args.items.filter((it) => it.op !== 'trash')
+      const { w } = await setup([reorgApprovalOf('in-r1', { job_id: 'j1', args })])
+      const card = w.find('.agent-card--compact')
+      expect(card.find('[role="tree"]').exists()).toBe(false)
+      expect(card.find('.agent-card-reorg-counts').text()).toBe('2 new folders, 3 moves, 0 to the trash')
+      expect(card.find('.agent-card-reorg-ticked').text()).toBe('All 5 items ticked')
+      const link = card.find('.agent-card-review')
+      expect(link.text()).toBe('Review…')
+      expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-approvals', query: { approval: 'in-r1' } })
+    })
+
+    it('leaves a proposal that moves items to the trash out of approving all, even with nothing ticked', async () => {
+      const r = reorgApprovalOf('in-t', { job_id: 'j1' })
+      const { w, platform } = await setup([r, approvalOf('in-t2', { job_id: 'j1' }), approvalOf('in-t3', { job_id: 'j1' })])
+      selectIn(platform, r, [])
+      await flushPromises()
+      expect(button(w, 'Approve all 2').attributes('disabled')).toBeUndefined()
+      expect(button(w, 'Reject all 3')).toBeDefined()
+      expect(w.find('.agent-group-nothing').exists()).toBe(false)
+      expect(w.find('.agent-group-review').text()).toBe(
+        'A proposal that moves items to the trash is left out of approving all; review it in full to approve it.'
+      )
+    })
+
+    it('leaves a proposal whose items cannot be read out of the bulk decision', async () => {
+      const bad = reorgArgs() as { base: string; items: Record<string, unknown>[] }
+      bad.items[0] = { id: '1', op: 'copy', path: '/x' }
+      const { w } = await setup([
+        reorgApprovalOf('in-bad', { job_id: 'j1', args: bad }),
+        approvalOf('in-a2', { job_id: 'j1' }),
+        approvalOf('in-a3', { job_id: 'j1' })
+      ])
+      // it is left out of approving all, not of rejecting all
+      expect(button(w, 'Approve all 2')).toBeDefined()
+      expect(button(w, 'Reject all 3')).toBeDefined()
+      const card = w.find('[data-approval-id="in-bad"]')
+      expect(card.findAll('button').map((b) => b.text())).toEqual(['Reject'])
+      expect(card.find('.agent-card-reorg-counts').text()).toBe('The changes could not be read. Review them in full.')
+    })
   })
 })

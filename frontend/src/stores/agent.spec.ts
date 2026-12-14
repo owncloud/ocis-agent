@@ -397,6 +397,19 @@ describe('useAgentStore', () => {
     expect(s.server.count('GET /status')).toBe(st + 1)
   })
 
+  it('decide passes the approved items on', async () => {
+    const s = (current = setup(
+      defaultHandlers({
+        'POST /approvals/a1/decision': () => json(approvalOf('a1', { state: 'approved' }))
+      })
+    ))
+    s.start()
+    await flush()
+    await s.store.decide('a1', 'approve', 'h-a1', ['1', '2'])
+    const call = s.server.calls.find((c) => c.key === 'POST /approvals/a1/decision')
+    expect(call?.body).toEqual({ decision: 'approve', args_hash: 'h-a1', items: ['1', '2'] })
+  })
+
   it('decide removes the decided item even before the refresh answers', async () => {
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))

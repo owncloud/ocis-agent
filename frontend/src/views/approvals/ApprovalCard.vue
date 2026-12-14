@@ -3,8 +3,16 @@
     :class="[
       'agent-card',
       'agent-surface',
-      { 'agent-card-danger': danger, 'agent-card-ended': ended, 'agent-card--compact': compactView }
+      {
+        'agent-card-danger': danger,
+        'agent-card-ended': ended,
+        'agent-card--compact': compactView,
+        'agent-card--focused': highlighted === shown.id
+      }
     ]"
+    :data-approval-id="shown.id"
+    tabindex="-1"
+    @focusout="onFocusOut"
   >
     <p v-if="warning" class="agent-card-warning agent-notice agent-notice--danger">
       <oc-icon name="alert" size="small" />
@@ -38,7 +46,27 @@
       <span class="agent-label" v-text="$ngettext('Target:', 'Targets:', targets.length)" />
       <span v-for="(t, i) in targets" :key="i" class="agent-card-target agent-mono" v-text="quote(t)" />
     </p>
-    <div v-if="compactView" class="agent-card-body agent-card-body--compact">
+    <div v-if="compactReorg" class="agent-card-reorg-compact">
+      <p class="agent-card-reorg-counts" v-text="compactCountsText" />
+      <p v-if="compactCounts && compactSelectable && !reviewFirst" class="agent-card-reorg-ticked" v-text="tickedSummary" />
+      <p
+        v-if="reviewFirst"
+        class="agent-card-needs-review agent-notice agent-notice--warning"
+        v-text="$gettext('This proposal moves items to the trash. Review it in full before approving it.')"
+      />
+      <p
+        v-if="compactSelectable && decisions.selectionReset(shown)"
+        class="agent-reorg-reset agent-notice agent-notice--warning"
+        role="status"
+        v-text="$gettext('The proposal changed, so every item is ticked again. Check your choice.')"
+      />
+      <router-link
+        class="agent-card-review"
+        :to="{ name: `${APPID}-approvals`, query: { approval: shown.id } }"
+        v-text="$gettext('Review…')"
+      />
+    </div>
+    <div v-else-if="compactView" class="agent-card-body agent-card-body--compact">
       <div class="agent-card-args">
         <span class="agent-label" v-text="$gettext('Exact arguments')" />
         <JsonBlock :value="shown.args" max-height="12rem" />
@@ -57,6 +85,13 @@
         <JsonBlock :value="shown.preview" max-height="12rem" />
       </details>
     </div>
+    <LazyDetails
+      v-else-if="collapsible && reorg"
+      class="agent-card-disclosure"
+      :summary="$gettext('Exact arguments and preview')"
+    >
+      <ReorgBody :approval="shown" :editable="false" :lossy="lossy" />
+    </LazyDetails>
     <details v-else-if="collapsible" class="agent-card-disclosure">
       <summary v-text="$gettext('Exact arguments and preview')" />
       <div class="agent-card-body">
@@ -79,6 +114,7 @@
         </div>
       </div>
     </details>
+    <ReorgBody v-else-if="reorg" :approval="shown" :editable="pending && !ended" :lossy="lossy" />
     <div v-else class="agent-card-body">
       <div class="agent-card-args">
         <span class="agent-label" v-text="$gettext('Exact arguments')" />
@@ -102,12 +138,23 @@
       <span class="agent-label" v-text="$gettext('Agent\'s explanation (unverified)')" />
       <TextBlock :text="shown.rationale" :max-lines="compactView ? 3 : undefined" />
     </div>
+    <p v-if="partialText" class="agent-card-partial" v-text="partialText" />
     <OutcomeBlock v-if="shown.outcome" :outcome="shown.outcome" />
     <template v-if="pending">
       <p
         v-if="ended"
         class="agent-card-ended-note agent-notice agent-notice--warning"
         v-text="$gettext('The job ended; this can no longer be approved')"
+      />
+      <p
+        v-if="!canApprove && !compactReorg"
+        class="agent-card-unreadable agent-notice agent-notice--warning"
+        v-text="$gettext('The changes of this proposal cannot be read, so it can only be rejected.')"
+      />
+      <p
+        v-if="nothingTicked"
+        class="agent-card-nothing agent-notice agent-notice--warning"
+        v-text="$gettext('Nothing is ticked. Tick at least one item, or reject the proposal.')"
       />
       <div class="agent-card-actions">
         <template v-if="rejectFirst">
@@ -119,22 +166,24 @@
             v-text="$gettext('Reject')"
           />
           <oc-button
+            v-if="canApprove && !reviewFirst"
             appearance="filled"
             variation="danger"
-            :disabled="disabled"
+            :disabled="disabled || nothingTicked"
             :aria-label="ariaLabel($gettext('Approve %{tool}'))"
             @click="decide('approve')"
-            v-text="$gettext('Approve')"
+            v-text="approveLabel"
           />
         </template>
         <template v-else>
           <oc-button
+            v-if="canApprove && !reviewFirst"
             appearance="filled"
             :variation="danger ? 'danger' : 'primary'"
-            :disabled="disabled"
+            :disabled="disabled || nothingTicked"
             :aria-label="ariaLabel($gettext('Approve %{tool}'))"
             @click="decide('approve')"
-            v-text="$gettext('Approve')"
+            v-text="approveLabel"
           />
           <oc-button
             appearance="outline"
@@ -156,12 +205,18 @@ import TextBlock from '../../components/TextBlock.vue'
 import JsonBlock from '../../components/JsonBlock.vue'
 import RiskBadge from '../../components/RiskBadge.vue'
 import OutcomeBlock from './OutcomeBlock.vue'
+import ReorgBody from './ReorgBody.vue'
+import LazyDetails from '../../components/LazyDetails.vue'
+import { allItemIds, reorgCounts } from './reorg'
+import { countsLine } from './reorgText'
+import { APPID } from '../../appid'
 import { usePlatform } from '../../platform'
 import { useAgentStore } from '../../stores/agent'
 import { formatDuration, formatTime } from '../../util/format'
 import { visibleText } from '../../util/visibleText'
 import { quote, targetsOf } from './targets'
-import { needsConfirm, useDecisions } from './decisions'
+import { isItemsCall, needsConfirm, useDecisions } from './decisions'
+import { useApprovalFocus } from './focus'
 import type { Approval, ApprovalState, Decision, Risk } from '../../api/types'
 
 // ApprovalCard shows one approval: exactly what will execute (the stored
@@ -180,10 +235,27 @@ const shown = computed(() => store.viewOf(props.approval))
 const { $gettext, $ngettext, interpolate } = useGettext()
 const platform = usePlatform()
 const decisions = useDecisions()
+// highlighted: the approval a link opened; this card stops highlighting
+// itself once the focus leaves it
+const highlighted = useApprovalFocus()
+const onFocusOut = (e: FocusEvent) => {
+  if (highlighted.value !== shown.value.id) return
+  const to = e.relatedTarget
+  if (to instanceof Node && (e.currentTarget as HTMLElement).contains(to)) return
+  highlighted.value = null
+}
 
 const pending = computed(() => shown.value.state === ('pending' satisfies ApprovalState))
 const ended = computed(() => shown.value.job_ended)
-const targets = computed(() => targetsOf(shown.value.preview, shown.value.args))
+// targets: for a proposal with items, none while it is pending (the
+// review shows what is ticked) and those of the approved items of a
+// partial approval
+const targets = computed(() => {
+  const a = shown.value
+  if ((reorg.value || compactReorg.value) && pending.value) return []
+  if (reorg.value && a.approved_args !== null && typeof a.approved_args === 'object') return targetsOf(undefined, a.approved_args)
+  return targetsOf(a.preview, a.args)
+})
 // Only decided history folds the arguments away; a pending approval and one
 // that needs verification always show them without a click.
 const collapsible = computed(() => !pending.value && !shown.value.needs_verification)
@@ -203,6 +275,57 @@ const warning = computed(() => {
       return $gettext('This action is visible to other people')
   }
   return $gettext('The risk of this action is unknown')
+})
+
+// compactReorg: a proposal with items in the compact form (chat reply,
+// task view, sidebar): only its counts, the ticked summary and a link to
+// review it in full; no approval when its items cannot be read.
+const compactReorg = computed(() => compactView.value && isItemsCall(shown.value))
+// reviewFirst: the compact form offers no Approve for a proposal that
+// moves items to the trash; it is approved from the full review only
+const reviewFirst = computed(() => compactReorg.value && decisions.needsReview(shown.value))
+const compactCounts = computed(() => (compactReorg.value ? reorgCounts(shown.value.args) : null))
+const compactCountsText = computed(() =>
+  compactCounts.value
+    ? countsLine(compactCounts.value, $ngettext, interpolate)
+    : $gettext('The changes could not be read. Review them in full.')
+)
+// compactSelectable: its items can be ticked (not for an ended job's)
+const compactSelectable = computed(() => compactReorg.value && decisions.selectable(shown.value))
+const tickedCount = computed(() => (compactSelectable.value ? decisions.selection(shown.value).size : 0))
+const tickedSummary = computed(() => {
+  const total = compactCounts.value?.total ?? 0
+  const n = tickedCount.value
+  return n === total
+    ? interpolate($ngettext('%{total} item ticked', 'All %{total} items ticked', total), { total }, true)
+    : interpolate($ngettext('%{n} of %{total} item ticked', '%{n} of %{total} items ticked', total), { n, total }, true)
+})
+// canApprove: a call with items whose items cannot be read is only
+// rejected, in every form of the card
+const canApprove = computed(() => decisions.approvable(shown.value))
+const approveLabel = computed(() => {
+  if (!compactReorg.value) return $gettext('Approve')
+  if (!compactSelectable.value) return $gettext('Approve all')
+  const n = tickedCount.value
+  return n === compactCounts.value?.total
+    ? $gettext('Approve all')
+    : interpolate($ngettext('Approve %{n} ticked', 'Approve %{n} ticked', n), { n }, true)
+})
+
+// reorg: the preview is a proposal of items with before/after trees
+// (files.reorganize), shown as trees whose items can be ticked.
+const reorg = computed(() => decisions.drawable(shown.value))
+const nothingTicked = computed(
+  () => pending.value && decisions.selectable(shown.value) && decisions.selection(shown.value).size === 0
+)
+const itemsOf = (v: unknown) => allItemIds(v && typeof v === 'object' ? (v as { items?: unknown }).items : undefined)
+// partialText: a partial approval names how many items it kept.
+const partialText = computed(() => {
+  const sub = shown.value.approved_args
+  if (sub === null || sub === undefined) return ''
+  const total = itemsOf(shown.value.args).length
+  const n = itemsOf(sub).length
+  return interpolate($ngettext('%{n} of %{total} item approved', '%{n} of %{total} items approved', total), { n, total }, true)
 })
 
 const decide = async (d: Decision) => {
@@ -318,9 +441,28 @@ const decidedAt = computed(() => {
   min-width: 0;
 }
 @container agent (min-width: 1000px) {
-  .agent-card-body {
+  .agent-card-body:not(.agent-card-body--wide) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+.agent-card--focused {
+  outline: 2px solid var(--oc-color-swatch-primary-default);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--oc-color-swatch-primary-default) 18%, transparent);
+}
+.agent-card[data-approval-id]:focus-visible {
+  outline: 2px solid var(--oc-color-swatch-primary-default);
+  outline-offset: 2px;
+}
+.agent-card-partial {
+  margin: 0;
+  font-weight: 600;
+}
+.agent-card-raw-preview > summary {
+  cursor: pointer;
+  color: var(--oc-color-text-muted);
+  font-size: var(--agent-font-s);
+  margin: var(--agent-space-2) 0 var(--agent-space-1);
 }
 .agent-card-disclosure > summary {
   cursor: pointer;
