@@ -167,7 +167,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.env = tools.Env{
 		UserID: userID, DriveID: drive, Creds: ocisclient.AppToken("einstein", "pw"),
-		Files: client, Memory: memory.New(client, st, memory.Limits{}),
+		Files: client, Memory: memory.New(client, st, memory.Limits{}), Reads: tools.NewReadBudget(1 << 40),
 	}
 	cfg := Config{Now: clk.Now}
 	if f.gate, err = NewGate(st, f.reg, cfg); err != nil {

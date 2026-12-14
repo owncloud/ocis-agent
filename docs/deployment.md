@@ -118,6 +118,35 @@ example next to an existing oCIS: env_file for the master key, a docker secret f
   read through `AGENT_LLM_API_KEY_FILE` must be readable by uid 10001 (`chown 10001` it, keep mode
   0600). A fresh named volume takes the owner of the image's `/data` automatically. Docker Desktop
   (macOS, Windows) maps ownership, so this only shows up on Linux.
+- **Document worker processes.** `files.read_text` converts PDF and office documents in a short-lived
+  child process: the sidecar starts its own binary again (`/proc/self/exe` on Linux, so a read-only
+  root is fine) with an environment of only `GOMAXPROCS=1`, at most two at a time, each killed 11
+  seconds after it got the file. Leave room for them in memory and process limits (`pids_limit`,
+  `mem_limit`): a worker aims at 256 MiB of heap and may map at most 1 GiB more than at its start
+  (Linux); it raises its own `oom_score_adj`, so when the container runs out of memory the kernel
+  stops a worker, not the sidecar. On macOS and Windows there is no address-space cap: only the heap
+  target and the kill apply (and on Windows no CPU or file limits either). The worker runs as the
+  same user as the sidecar, so this isolation bounds resources, it is not a confidentiality
+  boundary. On Linux the sidecar makes itself non-dumpable (`PR_SET_DUMPABLE`), so a worker cannot
+  ptrace it or read its environment or memory; this also disables core dumps of the sidecar and
+  same-uid debugging (`dlv attach`, `strace -p`) without `CAP_SYS_PTRACE`. A job converts at most
+  50 documents and stops after 20 failed conversions; these counts are per claim (a job's budgets
+  are fresh at every claim, and a job has at most `AGENT_MAX_RUNS` claims). As a conversion costs at
+  least 16 KiB of read budget whatever the file's size, one claim may download up to 50 x 2 MiB =
+  100 MiB of documents from oCIS; once a cap is reached a file named as a document is still
+  downloaded (only its content tells a document from text) and charged its size. The two worker slots are shared by all users of the sidecar,
+  fairly: while another user waits, a user already converting gets no second slot. A worker that
+  cannot start or is killed by the OOM killer gives "documents cannot be read right now" (retried
+  on the next read; a kill still counts as a conversion and costs at least 16 KiB, and either way the download is charged). Known limits: a PDF is refused when a
+  stream dictionary holds a comment or a backslash outside strings, a `stream` keyword does not
+  directly follow the object's dictionary, a `/Filter` is indirect (`/Filter 6 0 R`), an object
+  stream is not plain Flate, page content uses PostScript dictionary keywords or does not parse
+  cleanly inside an array or dictionary (a dictionary key without its value included), or a ToUnicode CMap is not of the standard shape (the
+  text of a page ends where the reader stops reading it, such as at many inline images); a page's
+  joined content may be at most 8 MiB; some lookups the PDF reader repeats
+  (a font set again, `/Differences` with indirect elements) are bounded only by the deadline; and
+  a stream whose
+  dictionary is over 64 KiB may decode at most 2 MiB.
 - **Health checks.** The image's `HEALTHCHECK` calls `http://127.0.0.1:9300/agent-api/healthz`. If
   you change `AGENT_HTTP_ADDR` or `AGENT_DEBUG_ADDR`, override the health check too. A worker-only
   container (`AGENT_ROLES=worker`) has no API listener: check `http://127.0.0.1:9301/readyz`

@@ -41,7 +41,7 @@ func newFixture(t *testing.T) fixture {
 	return fixture{
 		env: Env{
 			UserID: "u1", DriveID: testDrive, Creds: ocisclient.AppToken("einstein", "pw"),
-			Files: client, Memory: memory.New(client, st, memory.Limits{}),
+			Files: client, Memory: memory.New(client, st, memory.Limits{}), Reads: NewReadBudget(1 << 40),
 			WatchFolders: []string{"/docs"},
 		},
 		fake: fake,

@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/owncloud/ocis-agent/backend/internal/doctext"
 	"github.com/owncloud/ocis-agent/backend/internal/secrets"
 	"github.com/owncloud/ocis-agent/backend/internal/store/sqlite"
 )
@@ -211,5 +213,31 @@ func TestKillSwitchRefusesAMissingDatabase(t *testing.T) {
 		if err := run([]string{"killswitch", sub}); err != nil {
 			t.Errorf("%s with a database: %v", sub, err)
 		}
+	}
+}
+
+// The built binary runs document extractions as its own hidden worker
+// subcommand, which the command line does not offer.
+func TestTheBinaryIsItsOwnDocumentWorker(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the binary")
+	}
+	bin := filepath.Join(t.TempDir(), "ocis-agent")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(filepath.Join("..", "..", "internal", "doctext", "testdata", "report.docx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := os.ReadFile(filepath.Join("..", "..", "internal", "doctext", "testdata", "report.docx.md"))
+	doctext.SetWorker(bin, doctext.WorkerCommand)
+	t.Cleanup(func() { doctext.SetWorker("") })
+	doc, err := doctext.Extract(context.Background(), "/report.docx", data, doctext.Options{})
+	if err != nil || doc.Markdown != string(want) {
+		t.Fatalf("doc = %q, %v", doc.Markdown, err)
+	}
+	if err := run([]string{doctext.WorkerCommand}); err == nil || !strings.Contains(err.Error(), "unknown command") || strings.Contains(err.Error(), "known commands: migrate, killswitch, backup, ") {
+		t.Fatalf("the worker must not be a command of run: %v", err)
 	}
 }
