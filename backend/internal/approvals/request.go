@@ -51,7 +51,8 @@ func cutRationale(s string, max int) string {
 // Request records the approvals for the calls and puts the job to sleep, in
 // one transaction: it inserts one pending approval per entry (fenced), appends
 // an approval_requested audit event for each, and releases the job to
-// waiting_approval with checkpoint. A job therefore never waits without its
+// waiting_approval with checkpoint. A call whose tool the job's skill no
+// longer allows refuses the whole batch with ErrNotAllowed. A job therefore never waits without its
 // approvals and never has approvals while it still runs.
 func (g *Gate) Request(ctx context.Context, claim store.Claim, pending []Pending, checkpoint json.RawMessage) ([]store.Approval, error) {
 	if len(pending) == 0 {
@@ -87,6 +88,15 @@ func (g *Gate) Request(ctx context.Context, claim store.Claim, pending []Pending
 		out = out[:0]
 		if err := tx.AssertLease(userID, jobID, claim.Fence); err != nil {
 			return err
+		}
+		sk, err := tx.GetJobSkill(userID, jobID)
+		if err != nil {
+			return err
+		}
+		for _, p := range pending {
+			if !sk.Allows(p.Call.Tool) {
+				return ErrNotAllowed
+			}
 		}
 		live, err := liveActions(tx, userID, jobID)
 		if err != nil {

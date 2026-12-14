@@ -38,6 +38,7 @@ var errorMessages = map[string]string{
 	"not_enrolled":           "You are not enrolled; enrol first.",
 	"budget_exhausted":       "Today's token budget is used up; it resets at midnight UTC.",
 	"too_many_pending":       "Too many messages are still waiting for an answer; try again later.",
+	"skill_not_applicable":   "This skill does not fit the selection of this conversation.",
 	"bad_context":            "The selection must be 1 to 20 existing files or folders of your personal drive, not its root or the agent's own folder.",
 	"credentials_invalid":    "The agent has no valid credentials for you; enrol again.",
 	"proactive_disabled":     "Proactive reviews are turned off in your settings.",

@@ -159,13 +159,19 @@ type job struct {
 	targetETag string
 	risk       tools.Risk
 	approval   *store.Approval
+	claim      store.Claim // set by exec: a retry re-checks the job's set
 }
 
 func (j job) info() tools.ExecInfo {
 	return tools.ExecInfo{IdemKey: j.idemKey, TargetETag: j.targetETag}
 }
 
-// Run executes the approval with this id for the claimed job.
+// Run executes the approval with this id for the claimed job. An approved
+// call whose tool is no longer in the job's set (a skill narrowed it after
+// the approval was requested) is not made: the approval is settled failed
+// with NotAvailableText in one fenced transaction (with policy_denied and
+// the step) in transaction A's place, and that failed Outcome is returned
+// with a nil error, so the job goes on. An executing one is still reconciled.
 func (x *Executor) Run(ctx context.Context, claim store.Claim, env tools.Env, approvalID string) (Outcome, error) {
 	var a store.Approval
 	if err := x.st.View(ctx, func(tx store.Tx) error {
@@ -203,10 +209,50 @@ func (x *Executor) Run(ctx context.Context, claim store.Claim, env tools.Env, ap
 	if a.State == store.ApprovalApproved && !x.cfg.Now().Before(a.ExpiresAt) {
 		return x.expire(ctx, claim, a)
 	}
-	return x.exec(ctx, claim, env, job{
+	out, err := x.exec(ctx, claim, env, job{
 		tool: tool, callID: a.CallID, args: a.Args, argsHash: a.ArgsHash, idemKey: a.IdemKey,
 		targetETag: a.TargetETag, risk: tool.Risk(a.Args), approval: &a,
 	})
+	if errors.Is(err, ErrNotAllowed) && a.State == store.ApprovalApproved {
+		// transaction A refused it and changed nothing
+		return x.refuse(ctx, claim, a)
+	}
+	return out, err
+}
+
+// refuse settles an approved approval whose tool the job no longer allows
+// as failed, in one fenced transaction that re-checks the job's set.
+func (x *Executor) refuse(ctx context.Context, claim store.Claim, a store.Approval) (Outcome, error) {
+	out := Outcome{State: OutcomeFailed, Reason: NotAvailableText}
+	err := x.st.InTx(ctx, func(tx store.Tx) error {
+		if err := tx.AssertLease(a.UserID, a.JobID, claim.Fence); err != nil {
+			return err
+		}
+		if err := allowed(tx, claim, a.Tool); !errors.Is(err, ErrNotAllowed) {
+			if err == nil {
+				return fmt.Errorf("approvals: the job's tools changed while refusing a call: %w", store.ErrConflict)
+			}
+			return err
+		}
+		if _, err := tx.TransitionApproval(a.UserID, a.ID, store.ApprovalApproved, store.ApprovalFailed, store.ApprovalPatch{Result: encode(out)}); err != nil {
+			return err
+		}
+		if err := x.event(tx, audit.Event{
+			UserID: a.UserID, JobID: a.JobID, Kind: audit.KindPolicyDenied, Tool: a.Tool, Risk: a.Risk,
+			ArgsHash: a.ArgsHash, Outcome: "denied", Detail: "approval=" + a.ID + " " + NotAvailableText,
+		}); err != nil {
+			return err
+		}
+		_, err := tx.AppendStep(store.JobStep{
+			JobID: a.JobID, Kind: "tool", Tool: a.Tool, CallID: a.CallID, Status: out.State.String(),
+			Summary: out.Reason, ApprovalID: a.ID,
+		}, claim.Fence)
+		return err
+	})
+	if err != nil {
+		return Outcome{}, err
+	}
+	return out, nil
 }
 
 // expire moves an approved but overdue approval to expired in one fenced
@@ -240,7 +286,10 @@ func (x *Executor) expire(ctx context.Context, claim store.Claim, a store.Approv
 
 // RunAuto executes an auto-allowed write (a write-risk tool that reports
 // AutoAllowed, that is a memory write) under the same protocol, without an
-// approval. The decision must come from Classify for this claim and call.
+// approval. The decision must come from Classify for this claim and call. A
+// tool outside the job's set is refused in transaction A (ErrNotAllowed, nothing
+// changes) unless an earlier start left an idempotency record, which is
+// reconciled.
 func (x *Executor) RunAuto(ctx context.Context, claim store.Claim, env tools.Env, d Decision, call Call) (Outcome, error) {
 	if d.Kind != KindAllow || d.Tool == nil || d.Risk != tools.RiskWrite || !d.Tool.AutoAllowed() {
 		return Outcome{}, fmt.Errorf("%w: only auto-allowed writes run without an approval", ErrBadCall)
@@ -264,7 +313,8 @@ func (x *Executor) RunAuto(ctx context.Context, claim store.Claim, env tools.Env
 
 // RunRead executes a read: no protocol is needed, but the call is audited and
 // recorded as a step. A refusal is a failed outcome the model reads; any
-// other error is returned to the runner and nothing is recorded.
+// other error is returned to the runner and nothing is recorded. A tool
+// outside the job's set is refused before it runs (ErrNotAllowed).
 func (x *Executor) RunRead(ctx context.Context, claim store.Claim, env tools.Env, d Decision, call Call) (Outcome, error) {
 	if d.Kind != KindAllow || d.Tool == nil || d.Risk != tools.RiskRead {
 		return Outcome{}, fmt.Errorf("%w: RunRead only runs reads", ErrBadCall)
@@ -280,6 +330,9 @@ func (x *Executor) RunRead(ctx context.Context, claim store.Claim, env tools.Env
 	}
 	if d.Tool.Risk(d.Args) != tools.RiskRead {
 		return Outcome{}, fmt.Errorf("%w: the risk is not read", ErrBadCall)
+	}
+	if err := x.st.View(ctx, func(tx store.Tx) error { return allowed(tx, claim, d.Tool.Name()) }); err != nil {
+		return Outcome{}, err
 	}
 	res, err := d.Tool.Execute(ctx, env, d.Args, tools.ExecInfo{IdemKey: d.IdemKey})
 	var out Outcome
@@ -336,6 +389,7 @@ var errUnfinished = errors.New("approvals: a previous attempt did not finish")
 // 401). An interrupted call (the context ended) returns an error only and
 // records nothing: the record stays started for the next Run to reconcile.
 func (x *Executor) exec(ctx context.Context, claim store.Claim, env tools.Env, j job) (Outcome, error) {
+	j.claim = claim
 	existing, err := x.begin(ctx, claim, j)
 	if err != nil {
 		return Outcome{}, err
@@ -361,6 +415,23 @@ func (x *Executor) exec(ctx context.Context, claim store.Claim, env tools.Env, j
 		return out, err
 	}
 	return out, nil
+}
+
+// notRunNotAllowed settles a call that did not happen and that the job's
+// set no longer allows.
+const notRunNotAllowed = "this tool is no longer available in this job; the action was not run"
+
+// allowed is ErrNotAllowed for a tool outside the job's set (read from the
+// database).
+func allowed(tx store.Tx, claim store.Claim, tool string) error {
+	sk, err := tx.GetJobSkill(claim.Job.UserID, claim.Job.ID)
+	if err != nil {
+		return fmt.Errorf("approvals: read the job's tools: %w", err)
+	}
+	if !sk.Allows(tool) {
+		return fmt.Errorf("%w: %s", ErrNotAllowed, tool)
+	}
+	return nil
 }
 
 // begin is transaction A.
@@ -405,6 +476,15 @@ func (x *Executor) begin(ctx context.Context, claim store.Claim, j job) (*store.
 		}
 		if rec != nil && (rec.Tool != j.tool.Name() || (j.approval != nil && !mustExist)) {
 			return fmt.Errorf("%w: the idempotency record does not belong to this call", ErrTampered)
+		}
+		// a fresh start needs the tool in the job's set; a call already
+		// under way (an idempotency record exists: an executing approval
+		// or an auto write that started before) is reconciled whatever the
+		// set says now, since its outcome must still be found out
+		if rec == nil {
+			if err := allowed(tx, claim, j.tool.Name()); err != nil {
+				return err
+			}
 		}
 		existing = rec
 		return nil
@@ -461,6 +541,14 @@ func (x *Executor) resolve(ctx context.Context, env tools.Env, j job, cause erro
 	case tools.ReconRetry:
 		if retried {
 			return unknown, nil
+		}
+		// the call did not happen: run it again only if the job still
+		// allows the tool (a skill may have narrowed it since)
+		if err := x.st.View(ctx, func(tx store.Tx) error { return allowed(tx, j.claim, j.tool.Name()) }); err != nil {
+			if errors.Is(err, ErrNotAllowed) {
+				return Outcome{State: OutcomeFailed, Reason: notRunNotAllowed, Reconciled: true}, nil
+			}
+			return Outcome{}, err
 		}
 		return x.attempt(ctx, env, j, true)
 	}

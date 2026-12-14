@@ -55,6 +55,11 @@ func (r *Runner) processCalls(ctx context.Context, claim store.Claim, env tools.
 	if len(pending) == 0 {
 		return false, nil
 	}
+	// a skills.use after a collected call may have hidden its tool
+	pending, stop, err := r.allowedPending(ctx, claim, cp, pending)
+	if stop || err != nil || len(pending) == 0 {
+		return stop, err
+	}
 	return r.request(ctx, claim, cp, pending)
 }
 
@@ -77,6 +82,9 @@ func (r *Runner) approvalsByCall(ctx context.Context, claim store.Claim) (map[st
 // resolveNew classifies a call that has no approval yet and runs, denies or
 // collects it.
 func (r *Runner) resolveNew(ctx context.Context, claim store.Claim, env tools.Env, cp *Checkpoint, c llm.ToolCall, pending *[]approvals.Pending) (bool, error) {
+	if c.Name == store.SkillsUseTool {
+		return r.useSkill(ctx, claim, env, cp, c)
+	}
 	// Prepare may already call oCIS
 	if stop, err := r.toolCheck(ctx, claim, &env); stop || err != nil {
 		return true, err
@@ -116,7 +124,7 @@ func (r *Runner) runRead(ctx context.Context, claim store.Claim, env tools.Env, 
 	}
 	switch {
 	case isCtxErr(ctx, err), lost(err),
-		errors.Is(err, approvals.ErrBadCall), errors.Is(err, approvals.ErrTampered):
+		errors.Is(err, approvals.ErrBadCall), errors.Is(err, approvals.ErrTampered), errors.Is(err, approvals.ErrNotAllowed):
 		return r.runError(ctx, claim, c.Name, err)
 	}
 	if errors.Is(err, ocisclient.ErrUnauthorized) {
@@ -171,7 +179,17 @@ func (r *Runner) resolveApproval(ctx context.Context, claim store.Claim, env too
 			return true, r.backoff(ctx, claim)
 		}
 		var afterWrite func(context.Context, bool)
-		if a.State == store.ApprovalApproved || a.State == store.ApprovalExecuting {
+		refused := false
+		if a.State == store.ApprovalApproved {
+			// a tool the job no longer allows is not run (Run settles it
+			// failed): no checks or own-write marks for it
+			jc, err := r.jobContext(ctx, claim.Job)
+			if err != nil {
+				return true, err
+			}
+			refused = !jc.skill.Allows(a.Tool)
+		}
+		if !refused && (a.State == store.ApprovalApproved || a.State == store.ApprovalExecuting) {
 			// about to execute or reconcile
 			if stop, err := r.toolCheck(ctx, claim, &env); stop || err != nil {
 				return true, err
@@ -270,7 +288,8 @@ func (r *Runner) runError(ctx context.Context, claim store.Claim, tool string, e
 			state: store.JobFailed, reason: ReasonInternal,
 			events: []audit.Event{{Kind: audit.KindTampered, Tool: tool, Outcome: "refused"}},
 		})
-	case errors.Is(err, approvals.ErrWrongJob), errors.Is(err, approvals.ErrBadCall), errors.Is(err, store.ErrNotFound):
+	case errors.Is(err, approvals.ErrWrongJob), errors.Is(err, approvals.ErrBadCall), errors.Is(err, approvals.ErrNotAllowed),
+		errors.Is(err, store.ErrNotFound):
 		return true, r.fail(ctx, claim, ReasonInternal)
 	case errors.Is(err, ocisclient.ErrUnauthorized):
 		return true, r.unauthorized(ctx, claim)
@@ -291,15 +310,40 @@ func (r *Runner) deny(ctx context.Context, claim store.Claim, cp *Checkpoint, c 
 // an optional step and audit events, in one transaction that starts with
 // AssertLease.
 func (r *Runner) record(ctx context.Context, claim store.Claim, cp *Checkpoint, callID, text string, step *store.JobStep, events []audit.Event) (bool, error) {
-	cp.Messages = append(cp.Messages, llm.Message{Role: llm.RoleTool, ToolCallID: callID, Content: text})
-	raw, err := cp.Marshal()
-	if err != nil {
-		return true, r.fail(ctx, claim, ReasonTooLarge)
+	return r.recordWith(ctx, claim, cp, callID, text, step, events, nil)
+}
+
+// errTooLargeInTx is a checkpoint that became too large inside recordWith's
+// transaction.
+var errTooLargeInTx = errors.New("agent: checkpoint too large")
+
+// recordWith is record with also, if set, run in the same transaction after
+// AssertLease: it makes the tool message's text there (from what it wrote,
+// replacing text), and the checkpoint is encoded after it.
+func (r *Runner) recordWith(ctx context.Context, claim store.Claim, cp *Checkpoint, callID, text string, step *store.JobStep, events []audit.Event, also func(store.Tx) (string, error)) (bool, error) {
+	base := len(cp.Messages)
+	var raw []byte
+	if also == nil {
+		cp.Messages = append(cp.Messages, llm.Message{Role: llm.RoleTool, ToolCallID: callID, Content: text})
+		var err error
+		if raw, err = cp.Marshal(); err != nil {
+			return true, r.fail(ctx, claim, ReasonTooLarge)
+		}
 	}
 	j := claim.Job
 	if err := r.d.Store.InTx(ctx, func(tx store.Tx) error {
 		if err := tx.AssertLease(j.UserID, j.ID, claim.Fence); err != nil {
 			return err
+		}
+		if also != nil {
+			text, err := also(tx)
+			if err != nil {
+				return err
+			}
+			cp.Messages = append(cp.Messages[:base], llm.Message{Role: llm.RoleTool, ToolCallID: callID, Content: text})
+			if raw, err = cp.Marshal(); err != nil {
+				return errTooLargeInTx
+			}
 		}
 		for _, ev := range events {
 			ev.UserID, ev.JobID, ev.TS = j.UserID, j.ID, r.cfg.Now()
@@ -314,6 +358,9 @@ func (r *Runner) record(ctx context.Context, claim store.Claim, cp *Checkpoint, 
 		}
 		return tx.SaveCheckpoint(j.UserID, j.ID, raw, claim.Fence)
 	}); err != nil {
+		if errors.Is(err, errTooLargeInTx) {
+			return true, r.fail(ctx, claim, ReasonTooLarge)
+		}
 		return true, fmt.Errorf("agent: record tool result: %w", err)
 	}
 	return false, nil
@@ -339,7 +386,7 @@ func (r *Runner) request(ctx context.Context, claim store.Claim, cp *Checkpoint,
 			}
 		}
 		return false, nil
-	case errors.Is(err, approvals.ErrBadCall):
+	case errors.Is(err, approvals.ErrBadCall), errors.Is(err, approvals.ErrNotAllowed):
 		return true, r.fail(ctx, claim, ReasonInternal)
 	case isCtxErr(ctx, err):
 		return true, err

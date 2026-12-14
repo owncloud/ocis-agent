@@ -186,7 +186,7 @@ func summaryOf(j store.Job, steps []store.JobStep) store.JobSummary {
 	s := store.JobSummary{
 		ID: j.ID, UserID: j.UserID, TriggerKind: j.TriggerKind, TriggerRef: j.TriggerRef, Goal: j.Goal, State: j.State,
 		Attempt: j.Attempt, Runs: j.Runs, NotBefore: j.NotBefore, Error: j.Error, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt,
-		EndedAt: j.EndedAt, StepCount: len(steps), JobPartial: j.JobPartial,
+		EndedAt: j.EndedAt, StepCount: len(steps), JobPartial: j.JobPartial, Skill: j.Skill, Choice: j.Choice,
 	}
 	for _, st := range steps {
 		s.TokensIn += st.TokensIn
@@ -200,6 +200,7 @@ func jobViewOf(j store.JobSummary) jobView {
 		ID: j.ID, TriggerKind: j.TriggerKind, Goal: capText(j.Goal, maxGoalView), State: string(j.State),
 		Attempt: j.Attempt, Runs: j.Runs, CreatedAt: timeView(j.CreatedAt), UpdatedAt: timeView(j.UpdatedAt),
 		EndedAt: timeView(j.EndedAt), Error: j.Error, StepsCount: j.StepCount, TokensIn: j.TokensIn, TokensOut: j.TokensOut,
+		Skill: j.Skill, SkillExplicit: j.Choice,
 	}
 	v.Partial, v.PartialState = partialView(j.State, j.JobPartial)
 	// only a chat job's ref is shown: it is the conversation id the server

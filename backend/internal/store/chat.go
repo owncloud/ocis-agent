@@ -36,6 +36,11 @@ type Conversation struct {
 	// and never changes: a new selection is a new conversation. Paths and
 	// names are untrusted.
 	Context []ContextItem
+	// SkillChoice is the user's newest explicit skill choice in the
+	// conversation (LastSkillChoice: a skill name, "" for a lone "/", nil
+	// for none), read by GetConversation, GetConversationHead and
+	// ListConversations; InsertConversation ignores it.
+	SkillChoice *string
 }
 
 // Context item types.

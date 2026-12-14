@@ -23,6 +23,16 @@ import (
 // not fit the operation), not something the model did.
 var ErrBadCall = errors.New("approvals: invalid call")
 
+// ErrNotAllowed means a call's tool is outside the job's allowed set (its
+// skill narrowed it after the call was classified): Request, Run, RunAuto
+// and RunRead refuse it and nothing is written or executed.
+var ErrNotAllowed = errors.New("approvals: the tool is not available in this job")
+
+// NotAvailableText is the fixed denial of a tool outside the job's allowed
+// set, shown to the model (by the gate, the executor and the runner) and
+// recorded in policy_denied and the step.
+const NotAvailableText = "this tool is not available in this job"
+
 var callIDRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // Config tunes the gate and the executor. Zero fields take the defaults.
@@ -144,7 +154,9 @@ func NewGate(st store.Store, reg *tools.Registry, cfg Config) (*Gate, error) {
 	return &Gate{st: st, reg: reg, cfg: cfg}, nil
 }
 
-// Classify decides what to do with a call. It validates, canonicalises and
+// Classify decides what to do with a call. A tool outside the job's
+// allowed set (store.JobSkill, read from the database on every call) is
+// denied before anything else. It validates, canonicalises and
 // hashes the arguments, asks the tool to Prepare (which has no side effects),
 // and applies the rules: reads are allowed, memory writes (a write-risk tool
 // that reports AutoAllowed) are allowed, everything else needs approval. An
@@ -157,6 +169,19 @@ func (g *Gate) Classify(ctx context.Context, claim store.Claim, env tools.Env, c
 	}
 	if len(call.Args) > g.cfg.MaxArgsBytes {
 		return deny("the arguments are too large"), nil
+	}
+	// the job's allowed tools, from the database (a skill may have narrowed
+	// them since the claim)
+	var sk store.JobSkill
+	if err := g.st.View(ctx, func(tx store.Tx) error {
+		var err error
+		sk, err = tx.GetJobSkill(claim.Job.UserID, claim.Job.ID)
+		return err
+	}); err != nil {
+		return Decision{}, fmt.Errorf("approvals: read the job's tools: %w", err)
+	}
+	if !sk.Allows(call.Tool) {
+		return deny(NotAvailableText), nil
 	}
 	tool, ok := g.reg.Get(call.Tool)
 	if !ok {

@@ -31,6 +31,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/queue"
 	"github.com/owncloud/ocis-agent/backend/internal/scheduler"
 	"github.com/owncloud/ocis-agent/backend/internal/secrets"
+	"github.com/owncloud/ocis-agent/backend/internal/skills"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
 	"github.com/owncloud/ocis-agent/backend/internal/tools"
 )
@@ -87,6 +88,7 @@ type App struct {
 	auth      *auth.Service
 	validator *auth.Validator
 	registry  *tools.Registry
+	skills    *skills.Registry
 	gate      *approvals.Gate
 	executor  *approvals.Executor
 	queue     *queue.Queue
@@ -179,6 +181,10 @@ func Build(ctx context.Context, cfg config.Config, st store.Store, opts Options)
 	if a.registry, err = tools.NewDefault(); err != nil {
 		return nil, fmt.Errorf("app: tools: %w", err)
 	}
+	// a bad premade skill (or one naming an unknown tool) fails the start-up
+	if a.skills, err = skills.Premade(a.registry.Names()); err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
 	a.retrySettle, a.shutdownRequeueDelay = retrySettle, retrySettle
 	if opts.tune.shutdownRequeueDelay > 0 {
 		a.shutdownRequeueDelay = opts.tune.shutdownRequeueDelay
@@ -209,7 +215,7 @@ func Build(ctx context.Context, cfg config.Config, st store.Store, opts Options)
 		a.apiStop = make(chan struct{})
 		if a.api, err = api.NewServer(api.Deps{
 			Store: st, Validator: a.validator, Auth: a.auth, Gate: a.gate, Queue: waker, Memory: a.memory, Files: a.client,
-			Catalog: cfg.LLM.Catalog,
+			Catalog: cfg.LLM.Catalog, Skills: a.skills,
 			Cfg: api.Settings{
 				AllowedOrigin: cfg.AllowedOrigin, KillSwitchEnv: cfg.Agent.KillSwitch,
 				UserDailyTokens: cfg.API.UserDailyTokens, RatePerSecond: cfg.API.Rate, Burst: cfg.API.Burst,
@@ -257,6 +263,7 @@ func (a *App) buildWorkers(opts Options) error {
 	if a.runner, err = agent.NewRunner(agent.Deps{
 		Store: a.st, Queue: a.queue, Provider: provider, Catalog: cfg.LLM.Catalog, Registry: a.registry,
 		Gate: a.gate, Executor: a.executor, Env: a.env, Creds: a.auth, Cfg: rcfg, OwnWrites: own, Log: a.log,
+		Skills: a.skills,
 	}); err != nil {
 		return fmt.Errorf("app: runner: %w", err)
 	}

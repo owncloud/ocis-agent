@@ -2,9 +2,7 @@ package agent
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -65,26 +63,4 @@ func SelectionBlock(items []store.ContextItem) string {
 		lines = append(lines, "["+strconv.Itoa(omitted)+" more items omitted]")
 	}
 	return selectionHeader + "\n" + Fence("selection", "", "", strings.Join(lines, "\n"))
-}
-
-// selection returns the selection block of a chat job's conversation
-// (SelectionBlock), read from the database: nothing for other jobs, a
-// conversation without a selection or one deleted meanwhile.
-func (r *Runner) selection(ctx context.Context, j store.Job) (string, error) {
-	if !isChat(j) {
-		return "", nil
-	}
-	var c store.Conversation
-	err := r.d.Store.View(ctx, func(tx store.Tx) error {
-		var err error
-		c, err = tx.GetConversation(j.UserID, j.TriggerRef)
-		return err
-	})
-	if errors.Is(err, store.ErrNotFound) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return SelectionBlock(c.Context), nil
 }

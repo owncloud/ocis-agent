@@ -19,6 +19,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient/fakeocis"
 	"github.com/owncloud/ocis-agent/backend/internal/queue"
+	"github.com/owncloud/ocis-agent/backend/internal/skills"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
 	"github.com/owncloud/ocis-agent/backend/internal/store/sqlite"
 	"github.com/owncloud/ocis-agent/backend/internal/tools"
@@ -266,6 +267,7 @@ type fixture struct {
 	dbPath   string
 	calls    *toolCounter
 	pastJob  string // the job of the last user message added by addMessage
+	skills   *skills.Registry
 }
 
 // newFixture builds a runner's world: a SQLite store and the gate on the
@@ -327,7 +329,7 @@ func (f *fixture) deps() Deps {
 		Store: f.st, Queue: f.q, Provider: f.provider, Catalog: f.catalog, Registry: f.reg,
 		Gate: f.gate, Executor: f.ex,
 		Env:   EnvBuilder{Creds: f.creds, Store: f.st, Files: f.client, Memory: f.mem},
-		Creds: f.creds, Cfg: f.cfg,
+		Creds: f.creds, Cfg: f.cfg, Skills: f.skills,
 	}
 }
 

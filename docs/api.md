@@ -282,7 +282,7 @@ Query: `state` (`queued`, `running`, `waiting_approval`, `succeeded`, `failed`, 
   "state": "succeeded", "attempt": 0, "runs": 1,
   "created_at": "…", "updated_at": "…", "ended_at": "…",
   "error": "", "steps_count": 3, "tokens_in": 1500, "tokens_out": 200,
-  "partial": "", "partial_state": ""
+  "partial": "", "partial_state": "", "skill": "", "skill_explicit": null
 }], "next_cursor": null}
 ```
 
@@ -294,6 +294,11 @@ Query: `state` (`queued`, `running`, `waiting_approval`, `succeeded`, `failed`, 
 - `ended_at` is when the job reached a terminal state (null while live).
 - `error` is a fixed reason text of the runner, safe to show.
 - `tokens_in` / `tokens_out` are the sums over the job's steps.
+- `skill` is the name of the skill the job runs with now (see [Skills](#skills)), `""` without
+  one; the agent may have switched it during the job.
+- `skill_explicit` is the user's own choice in the job's message: the skill named with `/name`,
+  `""` for a lone `/` (no skill), `null` when the message chose nothing (a plain message, whether
+  it inherited a skill or not, and every job that is not a chat job). It never changes.
 - `partial` (untrusted, capped at 64 KiB) is the answer the model of a running job is writing, and
   `partial_state` what it is doing: `thinking` (no visible text yet), `writing` or `""`. Both are
   empty unless `state` is `running`. The text is unfinished and never the final answer (that is
@@ -459,8 +464,17 @@ Conversation object:
  "context": [{"path": "/Downloads", "file_id": "…", "type": "folder", "name": "Downloads",
               "size": null, "modified": "…"},
              {"path": "/Downloads/a.pdf", "file_id": "…", "type": "file", "name": "a.pdf",
-              "size": 1234, "modified": "…"}]}
+              "size": 1234, "modified": "…"}],
+ "skill_choice": "tidy", "skill_bound": true}
 ```
+
+`skill_choice` is the [skill](#skills) a plain follow-up message would run with now: the skill of
+the user's newest `/name` in the conversation if it still exists and fits the selection, `""`
+when the newest choice was a lone `/`, `null` without a choice or when the chosen skill is gone
+or no longer fits. `skill_bound` is `true` once the user made any explicit choice (`/name` or a
+lone `/`) in the conversation: its new jobs are then never offered a switch by the agent, also
+when `skill_choice` is `null` because the chosen skill is gone. A switch by the agent changes
+neither.
 
 `title`, and `path` and `name` of the context items, are untrusted. `context` is the selection
 the conversation was started about, in the order given, as oCIS reported it at creation (`type`
@@ -474,14 +488,18 @@ Message object:
 
 ```json
 {"id": "…", "role": "user", "content": "…", "job_id": "…", "created_at": "…",
- "job": {"id": "…", "state": "succeeded", "error": "", "partial": "", "partial_state": ""}}
+ "job": {"id": "…", "state": "succeeded", "error": "", "partial": "", "partial_state": "", "skill": "",
+         "skill_explicit": null}}
 ```
 
 `role` is `user`, `assistant` or `system`; `content` is untrusted (capped at 64 KiB). `job` is the
 current state of the job answering a user message (null for other roles): a job can end without
 any answer (cancelled, or failed by the reaper), so show its state and error instead of waiting.
 While the job is `running`, `partial` and `partial_state` are its unfinished answer as in the job
-object (untrusted, empty in every other state); refetch on a `messages` change.
+object (untrusted, empty in every other state); refetch on a `messages` change. `skill` and
+`skill_explicit` are as in the job object: the job's current skill and the user's choice in
+this message. The newest non-null `skill_explicit` of a conversation is the user's newest choice;
+what a plain follow-up inherits from it is the conversation's `skill_choice`.
 
 ### POST /agent-api/v1/conversations
 
@@ -542,25 +560,78 @@ Query `limit` (1-100), `cursor` (a message id of this conversation). Newest firs
 ### POST /agent-api/v1/conversations/{id}/messages
 
 Body `{"content": "…"}`: 1 to 8192 bytes of UTF-8 without control characters other than tab,
-newline and carriage return. Checked in one transaction, in this order:
+newline and carriage return.
+
+A text that starts with `/name` followed by whitespace, one of `,` `.` `:` `;` `!` `?` or the end
+of the text, where `name` is the name of a [skill](#skills) (`GET /skills`), runs the job with
+that skill (`/tidy, the reports folder` chooses tidy). A text that starts
+with `/` followed by whitespace or the end runs without a skill. Any other text, also an unknown
+`/name` (`/tmp is full, why?`), `/etc/passwd …`, `/Tidy` or a leading space, is a plain message:
+it inherits the user's newest explicit choice in the conversation (the conversation's
+`skill_choice`): the skill of the newest message that started with `/name` (by its current
+definition, if the skill still exists and fits the selection), or no skill if that message was a
+lone `/`. A skill the agent switched to never counts, and the tools of an
+earlier job are never reused. The
+content and the job's goal stay exactly the text as sent (`/tidy keep pdfs together` verbatim).
+
+Checked in one transaction, in this order:
 
 1. enrolled, else `409 not_enrolled`;
 2. the conversation is the caller's, else `404 not_found`;
-3. fewer than 5 live chat jobs, else `429 too_many_pending` (`Retry-After: 5`);
-4. fewer than 1000 chat jobs today (UTC), else `429 limit_reached` (`Retry-After` until UTC midnight);
-5. today's token budget not used up, else `429 budget_exhausted` (`Retry-After` until UTC midnight).
+3. a named skill fits the conversation's selection (`accepts` and item bounds), else
+   `400 skill_not_applicable` (the cooldown below is used up like for every refused send);
+4. fewer than 5 live chat jobs, else `429 too_many_pending` (`Retry-After: 5`);
+5. fewer than 1000 chat jobs today (UTC), else `429 limit_reached` (`Retry-After` until UTC midnight);
+6. today's token budget not used up, else `429 budget_exhausted` (`Retry-After` until UTC midnight).
 
 Then the job and the message are stored, an untitled conversation is named after the first 60
-characters, `chat_message` is audited and the workers are woken.
+characters, `chat_message` is audited (its detail names the job and, if any, its skill:
+`job=<id> skill=<name>`), a `/name` is also audited as `skill_used` with outcome `explicit`, and
+the workers are woken.
 
 ```json
 {"message": { … },
- "job": {"id": "…", "state": "queued"},
+ "job": {"id": "…", "state": "queued", "skill": "tidy", "skill_explicit": "tidy"},
  "agent": {"paused": false, "pause_reason": "", "kill_switch": false}}
 ```
 
 `202`. The message is accepted while the agent is paused or the kill switch is on; `agent` tells
 why nothing runs yet. Cooldown: 1 s per user (`429 rate_limited`).
+
+## Skills
+
+Skills are premade playbooks of the sidecar: instructions for the agent plus the tools it may use.
+The user names one with `/name` at the start of a chat message, or, in a conversation where the
+user never chose one, the agent switches to one that fits the user's request. The user's choice
+binds: once a conversation has a `/name` or a lone `/`, its jobs (the one of that message and every
+plain follow-up) are not offered a switch, and a switch the agent tries anyway is refused, so
+file content can never replace the playbook the user picked. A skill only ever narrows the tools
+of a job: the job may call only the skill's tools, every action still needs the usual approval,
+and a second skill in the same job intersects the tool set, so it never grows; the agent is told
+which tools it has after a switch. The server enforces this from the database; nothing a file or
+the model says changes it. A skill the agent switched to is never carried over to the next
+message; only the user's own `/name` or lone `/` is. Proactive reviews never use skills. A
+`/name` is audited as `skill_used` with outcome `explicit`, a switch by the agent with `model`
+(detail `skill=<name>`); a follow-up that inherits a skill gets no `skill_used` event (its
+`chat_message` names the skill). A call to a tool outside the job's set is refused and audited as
+`policy_denied`; an action approved before the job's tools were narrowed is not run and settles as
+`failed`.
+
+### GET /agent-api/v1/skills
+
+No query parameters; enrolment is not needed. Sorted by name; never the instructions.
+
+```json
+{"skills": [{"name": "tidy", "title": "Tidy this folder",
+             "description": "Proposes a cleaner folder structure as one reviewable change.",
+             "accepts": "folder", "min_items": 1, "max_items": 1}]}
+```
+
+`accepts` refers to the conversation's `context`: `folder` (exactly one folder), `file` (exactly
+one file), `files` (only files, `min_items` to `max_items` of them), `any` (files and folders,
+`min_items` to `max_items` items; with `min_items` 0 also a conversation without a selection) or
+`none` (only a conversation without a selection). A conversation without a selection therefore
+takes only skills with `none` or `any` (and `min_items` 0).
 
 ## Proactive reviews
 
@@ -614,7 +685,7 @@ the user's own requests); `detail` is untrusted (capped at 2 KiB in the list). K
 `action_executed`, `agent_dormant`, `agent_paused`, `agent_resumed`, `approval_acknowledged`,
 `approval_decided`, `approval_expired`, `approval_requested`, `chat_message`,
 `conversation_deleted`, `job_cancelled`, `job_finished`, `memory_changed`, `memory_edited`,
-`policy_changed`, `policy_denied`, `proactive_skipped`, `proactive_started`, `tampered`,
+`policy_changed`, `policy_denied`, `proactive_skipped`, `proactive_started`, `skill_used`, `tampered`,
 `token_anomaly`, `token_created`, `token_deleted`, `token_expired`, `token_invalid`,
 `token_label_closed`, `token_renewed`, `token_revoked_all`, `tool_call`, `unenrolled`. No event holds a token value, hash or label.
 
@@ -708,6 +779,7 @@ get `503 unavailable`.
 | `not_enrolled` | 409 | You are not enrolled; enrol first. |
 | `budget_exhausted` | 429 | Today's token budget is used up; it resets at midnight UTC. |
 | `too_many_pending` | 429 | Too many messages are still waiting for an answer; try again later. |
+| `skill_not_applicable` | 400 | This skill does not fit the selection of this conversation. |
 | `bad_context` | 400 | The selection must be 1 to 20 existing files or folders of your personal drive, not its root or the agent's own folder. |
 | `credentials_invalid` | 409 | The agent has no valid credentials for you; enrol again. |
 | `proactive_disabled` | 409 | Proactive reviews are turned off in your settings. |

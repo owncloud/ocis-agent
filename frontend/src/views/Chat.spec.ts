@@ -144,7 +144,8 @@ describe('Chat', () => {
       state,
       error: state === 'failed' ? 'The agent stopped because the usage budget is used up.' : '',
       partial,
-      partial_state
+      partial_state,
+      skill: '', skill_explicit: null
     })
     const st = chatState({
       conversations: [conversationOf('c1')],

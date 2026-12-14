@@ -170,6 +170,10 @@ export interface Job {
   tokens_out: number
   partial: string // the unfinished answer of a running job: untrusted, capped, '' otherwise
   partial_state: PartialState | (string & {})
+  skill: string // the skill the job runs with now (the agent may have switched it), '' without one
+  // the user's own choice in the job's message: the /name, '' for a lone '/',
+  // null when the message chose nothing (plain text, inherited or not)
+  skill_explicit: string | null
 }
 
 export interface Step {
@@ -253,6 +257,13 @@ export interface Conversation {
   title: string // untrusted
   created_at: string | null
   updated_at: string | null
+  // what a plain follow-up would inherit now: the skill of the user's newest
+  // /name (still known and fitting), '' after a lone '/', null for none
+  // (also when the chosen skill is gone or no longer fits)
+  skill_choice: string | null
+  // the user made an explicit choice here: new jobs are never offered a
+  // switch by the agent, whatever skill_choice is
+  skill_bound: boolean
 }
 
 export type ConversationPage = Page<'conversations', Conversation>
@@ -263,6 +274,8 @@ export interface MessageJob {
   error: string
   partial: string // as in Job: untrusted, '' unless the job is running
   partial_state: PartialState | (string & {})
+  skill: string // as in Job
+  skill_explicit: string | null // as in Job: the user's choice in this message (what is inherited is Conversation.skill_choice)
 }
 
 export interface Message {
@@ -278,8 +291,25 @@ export type MessagePage = Page<'messages', Message>
 
 export interface Sent {
   message: Message
-  job: { id: string; state: JobState | (string & {}) }
+  job: { id: string; state: JobState | (string & {}); skill: string; skill_explicit: string | null }
   agent: { paused: boolean; pause_reason: PauseReason | (string & {}); kill_switch: boolean }
+}
+
+// What a skill accepts, checked against the conversation's context.
+export type SkillAccepts = 'folder' | 'file' | 'files' | 'any' | 'none'
+
+// A premade skill (GET /skills); the instructions are never sent.
+export interface Skill {
+  name: string
+  title: string
+  description: string
+  accepts: SkillAccepts | (string & {})
+  min_items: number
+  max_items: number
+}
+
+export interface SkillList {
+  skills: Skill[]
 }
 
 export interface MemoryFileInfo {

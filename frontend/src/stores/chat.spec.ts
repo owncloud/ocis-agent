@@ -262,7 +262,13 @@ describe('useChatStore', () => {
     ],
     ['not_enrolled', apiErr(409, 'not_enrolled'), 'The agent is not set up for you yet. Set it up first.', undefined],
     ['not_found', apiErr(404, 'not_found'), 'This conversation no longer exists.', undefined],
-    ['invalid_request', apiErr(400, 'invalid_request'), 'The request was not accepted. Check your input and try again.', undefined]
+    ['invalid_request', apiErr(400, 'invalid_request'), 'The request was not accepted. Check your input and try again.', undefined],
+    [
+      'skill_not_applicable',
+      apiErr(400, 'skill_not_applicable'),
+      'This skill does not fit the files and folders of this conversation. Send the message without the skill, or start a conversation about other items.',
+      undefined
+    ]
   ]
 
   it.each(refusals)('keeps the draft and shows a fixed message on %s', async (code, res, text, retry) => {
@@ -596,7 +602,8 @@ describe('useChatStore', () => {
       state: 'running',
       error: '',
       partial,
-      partial_state
+      partial_state,
+      skill: '', skill_explicit: null
     })
     const st = chatState({
       conversations: [conversationOf('c1')],
@@ -647,7 +654,7 @@ describe('useChatStore', () => {
   ])('shows no partial for a %s job with %j (%s)', async (state, partial, partial_state) => {
     const st = chatState({
       conversations: [conversationOf('c1')],
-      messages: { c1: [userMessage('m1', { id: 'j1', state, error: '', partial, partial_state })] }
+      messages: { c1: [userMessage('m1', { id: 'j1', state, error: '', partial, partial_state, skill: '', skill_explicit: null })] }
     })
     const { chat } = await setup(st)
     await chat.openConversation('c1')
@@ -655,7 +662,7 @@ describe('useChatStore', () => {
   })
 
   it('shows no partial once the answer of its job is listed, nor on an answer or notice', async () => {
-    const job: MessageJob = { id: 'j1', state: 'running', error: '', partial: 'x', partial_state: 'writing' }
+    const job: MessageJob = { id: 'j1', state: 'running', error: '', partial: 'x', partial_state: 'writing', skill: '', skill_explicit: null }
     const st = chatState({
       conversations: [conversationOf('c1')],
       messages: {

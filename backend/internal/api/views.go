@@ -182,6 +182,11 @@ type jobView struct {
 	// "writing"); both are empty unless the job is running.
 	Partial      string `json:"partial"` // untrusted, capped
 	PartialState string `json:"partial_state"`
+	// Skill is the skill the job runs with ("" without one; the model may
+	// have switched it). SkillExplicit is the user's choice in the job's
+	// message: the /name, "" for a lone "/", null when it chose nothing.
+	Skill         string  `json:"skill"`
+	SkillExplicit *string `json:"skill_explicit"`
 }
 
 // jobDetailView is GET /jobs/{id}: the job, its timeline and the final
@@ -331,6 +336,14 @@ type conversationView struct {
 	CreatedAt *string           `json:"created_at"`
 	UpdatedAt *string           `json:"updated_at"`
 	Context   []contextItemView `json:"context"` // never null: [] without a selection
+	// SkillChoice is what a plain follow-up would inherit now: the skill of
+	// the user's newest explicit choice if it still exists and fits the
+	// selection, "" after a lone "/", null otherwise (no choice, or a
+	// chosen skill that is gone or no longer fits). SkillBound: the user
+	// made an explicit choice in the conversation, so its new jobs are not
+	// offered skills.use, whatever SkillChoice is.
+	SkillChoice *string `json:"skill_choice"`
+	SkillBound  bool    `json:"skill_bound"`
 }
 
 // contextItemView is one selected item, as oCIS reported it when the
@@ -365,8 +378,10 @@ type messageJobView struct {
 	Error string `json:"error"`
 	// Partial and PartialState as in jobView: empty unless the job is
 	// running.
-	Partial      string `json:"partial"` // untrusted, capped
-	PartialState string `json:"partial_state"`
+	Partial       string  `json:"partial"` // untrusted, capped
+	PartialState  string  `json:"partial_state"`
+	Skill         string  `json:"skill"`          // the job's skill, "" without one
+	SkillExplicit *string `json:"skill_explicit"` // as in jobView
 }
 
 // sentView is the 202 of POST /conversations/{id}/messages. The message is
@@ -381,8 +396,10 @@ type sentView struct {
 }
 
 type sentJobView struct {
-	ID    string `json:"id"`
-	State string `json:"state"`
+	ID            string  `json:"id"`
+	State         string  `json:"state"`
+	Skill         string  `json:"skill"`          // the job's skill, "" without one
+	SkillExplicit *string `json:"skill_explicit"` // as in jobView
 }
 
 type agentView struct {
