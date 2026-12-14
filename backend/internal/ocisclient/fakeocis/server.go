@@ -1,5 +1,6 @@
 // Package fakeocis is an in-memory stand-in for the parts of oCIS the agent
-// uses: Graph, WebDAV (with ETags), auth-app and the SSE notification stream.
+// uses: Graph, WebDAV (with ETags, file ids, versions and the personal trash),
+// auth-app and the SSE notification stream.
 // It reproduces the oCIS behaviour measured on the dev stack, including the
 // quirks (see the cases in server_test.go), and offers fault injection. It is
 // test support: production code must not import it.
@@ -34,16 +35,22 @@ type Request struct {
 	Method string
 	Path   string
 	Header http.Header
+	Body   string // PROPFIND bodies only
 }
 
 // TokenInfo describes a live app token.
 type TokenInfo struct{ Label, Value, User string }
 
 type node struct {
+	// id is the node id, the part of the file id after "!"; it survives
+	// overwrites, moves, deletes and restores, a copy gets a new one
+	id   string
 	dir  bool
 	data []byte
 	etag string
 	mod  time.Time
+	// versions are the replaced contents of the file, newest first
+	versions []*version
 	// tooEarly is how many more GETs answer 425 (the upload is still being
 	// postprocessed)
 	tooEarly int
@@ -63,6 +70,7 @@ type fault struct {
 	method, prefix string
 	status         int
 	times          int
+	skip           int // matches to let through before the fault applies
 	hang           bool
 	lose           bool          // handle the request, then withhold the response
 	lost           chan struct{} // signalled when a lost response's request took effect
@@ -81,19 +89,22 @@ type Server struct {
 	URL string
 	srv *httptest.Server
 
-	mu        sync.Mutex
-	accounts  map[string]*account
-	tokens    []*token
-	drives    map[string]map[string]*node
-	seq       int
-	clock     time.Time
-	faults    []*fault
-	reqs      []Request
-	subs      []*sub
-	heartbeat time.Duration
-	closing   chan struct{}
-	maxPut    int64
-	postproc  int // GETs answered 425 after each upload
+	mu       sync.Mutex
+	accounts map[string]*account
+	tokens   []*token
+	drives   map[string]map[string]*node
+	trash    map[string][]*trashItem // per drive, in deletion order
+	// lastVersion is the time in the newest version key issued per node id
+	lastVersion map[string]time.Time
+	seq         int
+	clock       time.Time
+	faults      []*fault
+	reqs        []Request
+	subs        []*sub
+	heartbeat   time.Duration
+	closing     chan struct{}
+	maxPut      int64
+	postproc    int // GETs answered 425 after each upload
 	// reprop: the end of an upload's postprocessing moves the ETag of the
 	// file's folders a second time, repropDelay after the 425 window ends
 	reprop      bool
@@ -104,11 +115,13 @@ type Server struct {
 func New(t testing.TB) *Server {
 	t.Helper()
 	s := &Server{
-		accounts: map[string]*account{},
-		drives:   map[string]map[string]*node{},
-		clock:    time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
-		closing:  make(chan struct{}),
-		maxPut:   defaultMaxPut,
+		accounts:    map[string]*account{},
+		drives:      map[string]map[string]*node{},
+		trash:       map[string][]*trashItem{},
+		lastVersion: map[string]time.Time{},
+		clock:       time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
+		closing:     make(chan struct{}),
+		maxPut:      defaultMaxPut,
 	}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
 	s.URL = s.srv.URL
@@ -124,7 +137,7 @@ func (s *Server) AddUser(username, password, userID, driveID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.accounts[username] = &account{username: username, password: password, id: userID, driveID: driveID}
-	s.drives[driveID] = map[string]*node{"/": {dir: true, etag: s.nextETag(), mod: s.clock}}
+	s.drives[driveID] = map[string]*node{"/": {id: s.nextID(), dir: true, etag: s.nextETag(), mod: s.clock}}
 }
 
 // OIDCToken returns the Bearer value the fake accepts for username. It is a
@@ -152,6 +165,13 @@ func (s *Server) Fail(method, pathPrefix string, status, times int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.faults = append(s.faults, &fault{method: method, prefix: pathPrefix, status: status, times: times})
+}
+
+// FailAfter is Fail, but lets the first skip matching requests through.
+func (s *Server) FailAfter(method, pathPrefix string, status, skip, times int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults = append(s.faults, &fault{method: method, prefix: pathPrefix, status: status, times: times, skip: skip})
 }
 
 // Hang makes matching requests never answer until the client gives up.
@@ -210,11 +230,11 @@ func (s *Server) PutFile(driveID, p string, data []byte) string {
 	p = path.Clean("/" + p)
 	for dir := path.Dir(p); dir != "/"; dir = path.Dir(dir) {
 		if _, ok := nodes[dir]; !ok {
-			nodes[dir] = &node{dir: true}
+			nodes[dir] = &node{id: s.nextID(), dir: true}
 			s.bump(nodes, dir)
 		}
 	}
-	nodes[p] = &node{data: append([]byte(nil), data...)}
+	s.write(nodes, p, append([]byte(nil), data...))
 	s.bump(nodes, p)
 	return nodes[p].etag
 }
@@ -323,6 +343,26 @@ func (s *Server) DropStreams() {
 	s.subs = nil
 }
 
+func (s *Server) nextID() string {
+	s.seq++
+	return fmt.Sprintf("%08x-0000-4000-8000-%012x", s.seq, s.seq)
+}
+
+// write stores data at the file p: an existing file keeps its id and gets a
+// version of the content it replaces. The caller bumps the etags. Callers
+// hold s.mu.
+func (s *Server) write(nodes map[string]*node, p string, data []byte) *node {
+	n := &node{data: data}
+	if old, ok := nodes[p]; ok && !old.dir {
+		n.id = old.id
+		n.versions = append([]*version{s.versionOf(old)}, old.versions...)
+	} else {
+		n.id = s.nextID()
+	}
+	nodes[p] = n
+	return n
+}
+
 func (s *Server) nextETag() string {
 	s.seq++
 	return fmt.Sprintf(`"%d"`, s.seq)
@@ -344,8 +384,14 @@ func (s *Server) bump(nodes map[string]*node, p string) {
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	var body string
+	if r.Method == "PROPFIND" {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		body = string(b)
+		r.Body = io.NopCloser(bytes.NewReader(b))
+	}
 	s.mu.Lock()
-	s.reqs = append(s.reqs, Request{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone()})
+	s.reqs = append(s.reqs, Request{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Body: body})
 	f := s.matchFault(r)
 	s.mu.Unlock()
 	if f != nil && f.lose {
@@ -391,6 +437,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.authApp(w, r, acct)
 	case p == ssePath:
 		s.sse(w, r, acct)
+	case strings.HasPrefix(p, metaPrefix):
+		s.meta(w, r, acct)
+	case strings.HasPrefix(p, trashPrefix):
+		s.trashReq(w, r, acct)
 	case strings.HasPrefix(p, davPrefix):
 		s.dav(w, r, acct)
 	default:
@@ -403,6 +453,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 func (s *Server) matchFault(r *http.Request) *fault {
 	for _, f := range s.faults {
 		if f.times == 0 || (f.method != "" && f.method != r.Method) || !strings.HasPrefix(r.URL.Path, f.prefix) {
+			continue
+		}
+		if f.skip > 0 {
+			f.skip--
 			continue
 		}
 		if f.times > 0 {
@@ -578,16 +632,16 @@ func (s *Server) dav(w http.ResponseWriter, r *http.Request, a *account) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		nodes[p] = &node{dir: true}
+		nodes[p] = &node{id: s.nextID(), dir: true}
 		s.bump(nodes, p)
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodDelete:
-		// If-Match is ignored, exactly like oCIS
+		// If-Match is ignored, exactly like oCIS; the item goes to the trash
 		if _, ok := nodes[p]; !ok || p == "/" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		remove(nodes, p)
+		s.toTrash(drive, nodes, p)
 		s.bump(nodes, path.Dir(p))
 		w.WriteHeader(http.StatusNoContent)
 	case "MOVE", "COPY":
@@ -620,7 +674,8 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, drive string, nodes
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	nodes[p] = &node{data: data, tooEarly: s.postproc, repropagate: s.reprop && s.postproc > 0}
+	n := s.write(nodes, p, data)
+	n.tooEarly, n.repropagate = s.postproc, s.reprop && s.postproc > 0
 	s.bump(nodes, p)
 	if s.reprop && s.postproc == 0 {
 		s.repropagate(drive, p)
@@ -649,17 +704,41 @@ func (s *Server) moveCopy(w http.ResponseWriter, r *http.Request, drive string, 
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if dst == "/" || strings.HasPrefix(p, dst+"/") {
+		// onto an ancestor of the source is 409, whatever Overwrite says
+		// (measured for a file onto its parent folder; deeper ancestors and
+		// the root are extrapolated from that)
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	if pn, ok := nodes[path.Dir(dst)]; !ok || !pn.dir {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	_, exists := nodes[dst]
+	old, exists := nodes[dst]
 	if exists {
 		if r.Header.Get("Overwrite") == "F" {
 			w.WriteHeader(http.StatusPreconditionFailed)
 			return
 		}
-		remove(nodes, dst)
+		// measured: a COPY of a file onto a file overwrites it in place (it
+		// keeps its id, the replaced content becomes a version); a MOVE sends
+		// the replaced item to the trash
+		// (postprocessing of this COPY, a 425 window or a second ETag move,
+		// is not measured and not modelled)
+		if src := nodes[p]; r.Method == "COPY" && !src.dir && !old.dir {
+			s.write(nodes, dst, append([]byte(nil), src.data...))
+			s.bump(nodes, dst)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method == "MOVE" {
+			// measured for a file onto a file; a folder on either side is
+			// not measured
+			s.toTrash(drive, nodes, dst)
+		} else {
+			remove(nodes, dst) // a folder copied over: not measured
+		}
 	}
 	var keys []string
 	for k := range nodes {
@@ -670,7 +749,11 @@ func (s *Server) moveCopy(w http.ResponseWriter, r *http.Request, drive string, 
 	sort.Strings(keys)
 	for _, k := range keys {
 		src := nodes[k]
-		nodes[dst+strings.TrimPrefix(k, p)] = &node{dir: src.dir, data: append([]byte(nil), src.data...), etag: s.nextETag(), mod: s.clock}
+		n := &node{id: src.id, versions: src.versions, dir: src.dir, data: append([]byte(nil), src.data...), etag: s.nextETag(), mod: s.clock}
+		if r.Method == "COPY" { // a copy is a new node without versions
+			n.id, n.versions = s.nextID(), nil
+		}
+		nodes[dst+strings.TrimPrefix(k, p)] = n
 	}
 	if r.Method == "MOVE" {
 		remove(nodes, p)
@@ -713,6 +796,10 @@ func (s *Server) propfind(w http.ResponseWriter, r *http.Request, drive string, 
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
+	// like oCIS, the file id only when asked for (or with an empty body,
+	// which is allprop)
+	reqBody, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	withID := len(bytes.TrimSpace(reqBody)) == 0 || bytes.Contains(reqBody, []byte("fileid"))
 	list := []string{p}
 	if r.Header.Get("Depth") != "0" && n.dir {
 		var children []string
@@ -728,8 +815,11 @@ func (s *Server) propfind(w http.ResponseWriter, r *http.Request, drive string, 
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">`)
 	for _, k := range list {
 		n := nodes[k]
-		fmt.Fprintf(&b, `<d:response><d:href>%s</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><d:getlastmodified>%s</d:getlastmodified>`,
-			xmlEscape(s.href(drive, k, n.dir)), n.etag, n.mod.UTC().Format(http.TimeFormat))
+		fmt.Fprintf(&b, `<d:response><d:href>%s</d:href><d:propstat><d:prop>`, xmlEscape(s.href(drive, k, n.dir)))
+		if withID {
+			fmt.Fprintf(&b, `<oc:fileid>%s</oc:fileid>`, xmlEscape(drive+"!"+n.id))
+		}
+		fmt.Fprintf(&b, `<d:getetag>%s</d:getetag><d:getlastmodified>%s</d:getlastmodified>`, n.etag, n.mod.UTC().Format(http.TimeFormat))
 		if n.dir {
 			b.WriteString(`<d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`)
 			b.WriteString(`<d:propstat><d:prop><d:getcontentlength></d:getcontentlength></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>`)

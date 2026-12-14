@@ -132,7 +132,7 @@ func TestSSEEventsForNothingWatchedAreIgnored(t *testing.T) {
 	if n, _ := w.poll(s); n != 0 {
 		t.Fatalf("polled %d after unrelated events", n)
 	}
-	for _, name := range []string{"folder-created", "postprocessing-finished", "item-renamed", "item-trashed"} {
+	for _, name := range []string{"folder-created", "postprocessing-finished", "item-renamed", "item-trashed", "item-restored"} {
 		w.fake.Publish("name-"+u, "y", name, `{}`)
 		before := s.sse.received.Load()
 		eventually(t, "the event is received", func() bool { return s.sse.received.Load() == before+1 })

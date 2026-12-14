@@ -25,8 +25,28 @@ var (
 	ErrMalformed       = errors.New("ocisclient: malformed response")
 	ErrNoCredentials   = errors.New("ocisclient: missing credentials")
 	ErrNoPersonalDrive = errors.New("ocisclient: no personal drive")
-	ErrStreamClosed    = errors.New("ocisclient: event stream closed by the server")
-	ErrIdleTimeout     = errors.New("ocisclient: event stream idle timeout")
+	// ErrInvalid: an argument other than a path is unusable (for example
+	// RestoreVersion's missing expected ETag). Nothing was sent.
+	ErrInvalid = errors.New("ocisclient: invalid argument")
+	// ErrOutcomeUnknown: RestoreVersion's COPY or RestoreTrash's MOVE may
+	// have reached oCIS, but no definite answer came back (a dropped
+	// connection, a timeout, a lost response, a 5xx other than the measured
+	// 500 of an unknown version key). The restore may or may not have
+	// happened: reconcile with Stat and ListVersions (version) or a Stat of
+	// the destination (trash). It wraps only a cancelled or expired context
+	// besides itself.
+	ErrOutcomeUnknown = errors.New("ocisclient: outcome unknown")
+	// ErrNoParent: RestoreTrash's destination folder does not exist (409).
+	// It is not ErrNotFound, which means the trash key is gone.
+	ErrNoParent = errors.New("ocisclient: parent folder missing")
+	// ErrRestoreUnconfirmed: RestoreVersion's COPY definitely succeeded, but
+	// afterwards the requested path does not hold the file (it moved or was
+	// replaced meanwhile) or the confirming stat failed. The version was restored onto the
+	// file the id names, wherever it is now: treat the outcome as unknown.
+	// It wraps no other sentinel; callers check it before any other.
+	ErrRestoreUnconfirmed = errors.New("ocisclient: restored, but the file is no longer confirmed at that path")
+	ErrStreamClosed       = errors.New("ocisclient: event stream closed by the server")
+	ErrIdleTimeout        = errors.New("ocisclient: event stream idle timeout")
 )
 
 // StatusError is an unexpected HTTP status. Path is the URL path only: query

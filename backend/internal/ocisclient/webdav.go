@@ -16,7 +16,12 @@ import (
 
 const davPrefix = "/remote.php/dav/spaces/"
 
-const propfindBody = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>`
+// propfindBody asks for what listings need; statBody adds the file id, which
+// only Stat requests, so that large Depth 1 answers stay within maxBody.
+const (
+	propfindBody = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>`
+	statBody     = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/><oc:fileid/></d:prop></d:propfind>`
+)
 
 // Entry is a file or folder in a space.
 type Entry struct {
@@ -25,6 +30,11 @@ type Entry struct {
 	Size    int64
 	ETag    string // as the server sends it, quotes included: ready for If-Match
 	ModTime time.Time
+	// ID is the oCIS file id (oc:fileid, "<drive id>!<node id>"), stable
+	// across overwrites, moves and a delete and restore. Only Stat asks for
+	// it (List and Walk leave it empty); empty also if the server sent none.
+	// ListVersions takes it.
+	ID string
 }
 
 // target is a validated WebDAV address.
@@ -38,7 +48,9 @@ type target struct {
 // ".." and control characters are rejected rather than resolved, so a path
 // cannot climb out of what the caller meant.
 func davTarget(drive, p string) (target, error) {
-	if drive == "" || drive == "." || drive == ".." || strings.ContainsAny(drive, "/?#") {
+	// "trash-bin" would address the trash endpoints as if they were a drive
+	// (a DELETE of its root empties the whole trash)
+	if drive == "" || drive == "." || drive == ".." || strings.ContainsAny(drive, "/?#") || strings.EqualFold(drive, "trash-bin") {
 		return target{}, ErrInvalidPath
 	}
 	for _, r := range drive {
@@ -77,6 +89,7 @@ type multistatus struct {
 				ETag     string `xml:"getetag"`
 				Length   string `xml:"getcontentlength"`
 				Modified string `xml:"getlastmodified"`
+				FileID   string `xml:"http://owncloud.org/ns fileid"`
 				Type     struct {
 					Collection *struct{} `xml:"collection"`
 				} `xml:"resourcetype"`
@@ -89,35 +102,20 @@ type multistatus struct {
 // Hrefs that are not canonical, hold control characters or an encoded slash,
 // or point at another host are rejected.
 func (c *Client) hrefToPath(href, drive string) (string, error) {
-	bad := fmt.Errorf("ocisclient: PROPFIND: href: %w", ErrMalformed)
-	u, err := url.Parse(href)
+	p, err := c.hrefPath(href)
 	if err != nil {
-		return "", bad
-	}
-	if u.Host != "" {
-		base, err := url.Parse(c.base)
-		if err != nil || !strings.EqualFold(u.Host, base.Host) {
-			return "", bad
-		}
-	}
-	if strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
-		return "", bad
+		return "", err
 	}
 	prefix := davPrefix + drive
-	if u.Path != prefix && !strings.HasPrefix(u.Path, prefix+"/") {
+	if p != prefix && !strings.HasPrefix(p, prefix+"/") {
 		return "", fmt.Errorf("ocisclient: PROPFIND: href outside the requested space: %w", ErrMalformed)
 	}
-	rel := strings.TrimRight(strings.TrimPrefix(u.Path, prefix), "/")
+	rel := strings.TrimRight(strings.TrimPrefix(p, prefix), "/")
 	if rel == "" {
 		return "/", nil
 	}
-	for _, r := range rel {
-		if r < 0x20 || r == 0x7f {
-			return "", bad
-		}
-	}
 	if rel != path.Clean(rel) || !strings.HasPrefix(rel, "/") {
-		return "", bad
+		return "", fmt.Errorf("ocisclient: PROPFIND: href: %w", ErrMalformed)
 	}
 	return rel, nil
 }
@@ -126,13 +124,13 @@ func (c *Client) hrefToPath(href, drive string) (string, error) {
 // unusable (a control character in the name, outside the space, not
 // canonical) is left out and counted in dropped instead of failing the whole
 // listing; strict mode fails with ErrMalformed.
-func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth string, lenient bool) (_ []Entry, dropped int, _ target, _ error) {
+func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth, body string, lenient bool) (_ []Entry, dropped int, _ target, _ error) {
 	tg, err := davTarget(drive, p)
 	if err != nil {
 		return nil, 0, target{}, err
 	}
 	resp, err := c.do(ctx, cr, "PROPFIND", tg.esc, nil,
-		map[string]string{"Depth": depth, "Content-Type": "application/xml; charset=utf-8"}, []byte(propfindBody), maxBody)
+		map[string]string{"Depth": depth, "Content-Type": "application/xml; charset=utf-8"}, []byte(body), maxBody)
 	if err != nil {
 		return nil, 0, tg, err
 	}
@@ -158,6 +156,9 @@ func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth string,
 			if ps.Prop.ETag != "" && e.ETag == "" {
 				e.ETag = ps.Prop.ETag
 			}
+			if id := strings.TrimSpace(ps.Prop.FileID); id != "" && e.ID == "" {
+				e.ID = id
+			}
 			if ps.Prop.Type.Collection != nil {
 				e.Dir = true
 			}
@@ -176,9 +177,9 @@ func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth string,
 	return out, dropped, tg, nil
 }
 
-// Stat returns the entry at p (PROPFIND, depth 0).
+// Stat returns the entry at p (PROPFIND, depth 0), with its file id.
 func (c *Client) Stat(ctx context.Context, cr Creds, drive, p string) (Entry, error) {
-	entries, _, tg, err := c.propfind(ctx, cr, drive, p, "0", false)
+	entries, _, tg, err := c.propfind(ctx, cr, drive, p, "0", statBody, false)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -198,7 +199,7 @@ func (c *Client) List(ctx context.Context, cr Creds, drive, p string) ([]Entry, 
 }
 
 func (c *Client) list(ctx context.Context, cr Creds, drive, p string, lenient bool) ([]Entry, int, error) {
-	entries, dropped, tg, err := c.propfind(ctx, cr, drive, p, "1", lenient)
+	entries, dropped, tg, err := c.propfind(ctx, cr, drive, p, "1", propfindBody, lenient)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -396,6 +397,11 @@ func (c *Client) Copy(ctx context.Context, cr Creds, drive, from, to string) err
 	return c.moveCopy(ctx, cr, "COPY", drive, from, to)
 }
 
+// moveCopy maps 412 to ErrExists and 409 (a missing parent folder of to) to
+// ErrNotFound; RestoreTrash maps its 409 to ErrNoParent instead. oCIS also
+// answers 409 for a to that is an ancestor of from (measured for a file onto
+// its parent folder) and 403 for from itself, so those (and a to below from)
+// are refused here with ErrInvalidPath before anything is sent.
 func (c *Client) moveCopy(ctx context.Context, cr Creds, method, drive, from, to string) error {
 	src, err := davTarget(drive, from)
 	if err != nil {
@@ -405,7 +411,10 @@ func (c *Client) moveCopy(ctx context.Context, cr Creds, method, drive, from, to
 	if err != nil {
 		return err
 	}
-	if src.clean == "/" || dst.clean == "/" {
+	// the root, the source itself, an ancestor or a descendant of it: oCIS
+	// would answer 403 or 409 (which reads as "not found"), so refuse here
+	if src.clean == "/" || dst.clean == "/" || dst.clean == src.clean ||
+		strings.HasPrefix(src.clean, dst.clean+"/") || strings.HasPrefix(dst.clean, src.clean+"/") {
 		return ErrInvalidPath
 	}
 	hdr := map[string]string{"Destination": c.base + dst.esc, "Overwrite": "F"}

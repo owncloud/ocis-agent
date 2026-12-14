@@ -64,6 +64,7 @@ var fileEvents = map[string]bool{
 	"postprocessing-finished": true,
 	"item-renamed":            true,
 	"item-trashed":            true,
+	"item-restored":           true, // a trash restore (measured; a version restore emits nothing)
 }
 
 // sseHub holds one notification stream per eligible user. An event only
