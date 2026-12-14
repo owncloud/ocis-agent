@@ -50,6 +50,33 @@ type Config struct {
 	// "retry" is honoured; before that the previous holder's request may
 	// still be in flight and the outcome is unknown (default 2 minutes).
 	RetrySettle time.Duration
+	// EndedSettle is how long after its job ended a started record is left
+	// alone by ReconcileOrphans (default RetrySettle + 3 minutes): a long
+	// call (a reorganization of many items) of a job that was cancelled or
+	// lost its lease may still be running until its worker notices: its
+	// stop check sees a cancelled job within seconds, and a worker that
+	// cannot renew counts its lease lost a whole LeaseTTL after the last
+	// renewal. The process sets it to RetrySettle + LeaseTTL + 1 minute.
+	EndedSettle time.Duration
+	// ReclaimSettle is how long a later claim of a still-active job waits
+	// before it reconciles a started (not suspended) record an earlier claim
+	// left (default 45s = the oCIS per-request timeout 30s + 15s; the
+	// process derives it from the client's RequestTimeout). The runner
+	// checks the lease right before every changing request
+	// (tools.Env.Guard), and the new claim moved the fence, so the previous
+	// worker has at most one changing request in flight, which returns
+	// within the request timeout: after the window it has stopped, unless
+	// its process stalled between the check and sending (the residual
+	// risk; the per-item resume rules then record what it did as
+	// observed). A call of several requests (tools.MultiRequest) is always
+	// held back for the whole window; a single-request call sent its
+	// request right after its transaction A, so it is held only for what is
+	// left of the window since the record started (an older one is
+	// reconciled at once). < 0 disables the wait (tests).
+	ReclaimSettle time.Duration
+	// SuspendMaxAge is how long a call suspended by a pause may be resumed
+	// (default 7 days); an older one is settled as stopped instead.
+	SuspendMaxAge time.Duration
 	// OrphanGiveUp is the age after which ReconcileOrphans settles a record
 	// it still cannot check (failing environment, 401 from the tool) as
 	// unknown instead of leaving it open (default 24h).
@@ -73,6 +100,15 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RetrySettle <= 0 {
 		c.RetrySettle = 2 * time.Minute
+	}
+	if c.EndedSettle <= 0 {
+		c.EndedSettle = c.RetrySettle + 3*time.Minute
+	}
+	if c.ReclaimSettle == 0 {
+		c.ReclaimSettle = 45 * time.Second
+	}
+	if c.SuspendMaxAge <= 0 {
+		c.SuspendMaxAge = 7 * 24 * time.Hour
 	}
 	if c.OrphanGiveUp <= 0 {
 		c.OrphanGiveUp = 24 * time.Hour

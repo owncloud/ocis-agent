@@ -50,6 +50,8 @@ export const approvalOf = (id: string, over: Partial<Approval> = {}): Approval =
   needs_verification: false,
   acknowledged_at: null,
   acknowledged_by: '',
+  approved_args: null,
+  approved_args_hash: '',
   ...over
 })
 

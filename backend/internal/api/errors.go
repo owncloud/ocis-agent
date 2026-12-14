@@ -12,6 +12,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/auth"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
+	"github.com/owncloud/ocis-agent/backend/internal/tools"
 )
 
 // errorMessages are the fixed, client-facing texts per error code. A
@@ -33,6 +34,8 @@ var errorMessages = map[string]string{
 	"job_ended":              "The job has already ended.",
 	"stale_arguments":        "The action is not the one you were shown; reload it.",
 	"already_decided":        "This approval has already been decided.",
+	"inconsistent_selection": "Some selected items go into a new folder that is not selected; select that folder too or leave those items out.",
+	"tampered":               "This action no longer matches what was proposed and cannot be decided; it has been recorded in the activity log.",
 	"not_acknowledgeable":    "There is no uncertain outcome to acknowledge for this action.",
 	"limit_reached":          "A limit has been reached.",
 	"not_enrolled":           "You are not enrolled; enrol first.",
@@ -157,6 +160,10 @@ func classify(err error) (int, string) {
 		return http.StatusRequestEntityTooLarge, "too_large"
 	case errors.Is(err, approvals.ErrJobEnded):
 		return http.StatusConflict, "job_ended"
+	case errors.Is(err, tools.ErrInconsistentSelection):
+		return http.StatusConflict, "inconsistent_selection"
+	case errors.Is(err, approvals.ErrTampered):
+		return http.StatusConflict, "tampered"
 	case errors.Is(err, approvals.ErrActionLimit), errors.Is(err, store.ErrLimit):
 		return http.StatusConflict, "limit_reached"
 	case errors.Is(err, auth.ErrUnauthenticated):

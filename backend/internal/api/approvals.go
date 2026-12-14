@@ -79,6 +79,10 @@ func (v *approvalViewer) view(a store.Approval) (approvalView, error) {
 	if len(out.Args) == 0 {
 		out.Args = json.RawMessage("null")
 	}
+	out.ApprovedArgs, out.ApprovedArgsHash = json.RawMessage("null"), ""
+	if a.Partial() {
+		out.ApprovedArgs, out.ApprovedArgsHash = a.ApprovedArgs, a.ApprovedArgsHash
+	}
 	if len(out.Preview) == 0 {
 		out.Preview = json.RawMessage("{}")
 	}
@@ -97,7 +101,7 @@ func outcomeOf(a store.Approval, j *store.JobStatus) *outcomeView {
 		if err != nil {
 			return &outcomeView{State: "unknown", Reason: reasonUnreadable}
 		}
-		o := &outcomeView{State: so.Outcome, Reason: capText(so.Reason, maxReasonView)}
+		o := &outcomeView{State: so.Outcome, Reason: capText(so.Reason, maxReasonView), Stopped: so.Stopped && so.Outcome == "done"}
 		switch so.Outcome {
 		case "done", "failed", "unknown", "expired":
 		default:
@@ -106,6 +110,7 @@ func outcomeOf(a store.Approval, j *store.JobStatus) *outcomeView {
 		if so.Result != nil {
 			o.Summary = capText(so.Result.Summary, maxOutcomeView)
 			o.Diff = capText(so.Result.Diff, maxDiffView)
+			o.Items = so.Result.Items
 		}
 		return o
 	}
@@ -239,7 +244,7 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) error {
 func approvalBytes(list []store.Approval) int64 {
 	var n int64
 	for _, a := range list {
-		n += int64(len(a.Args) + len(a.Preview))
+		n += int64(len(a.Args) + len(a.ApprovedArgs) + len(a.Preview) + len(a.Result) + len(a.TargetETag) + len(a.Rationale))
 	}
 	return n
 }
@@ -290,6 +295,7 @@ func (s *Server) approvalViews(r *http.Request, user string, ids []string) ([]ap
 type decisionBody struct {
 	Decision json.RawMessage `json:"decision"`
 	ArgsHash json.RawMessage `json:"args_hash"`
+	Items    json.RawMessage `json:"items"`
 }
 
 type bulkDecisionBody struct {
@@ -300,6 +306,41 @@ type bulkDecisionBody struct {
 type bulkItem struct {
 	ID       json.RawMessage `json:"id"`
 	ArgsHash json.RawMessage `json:"args_hash"`
+	Items    json.RawMessage `json:"items"`
+}
+
+// maxDecisionItems caps the item ids of one partial decision (a call has
+// at most 500 items).
+const maxDecisionItems = 500
+
+// decisionItem builds the decision on one approval. raw is the optional
+// "items": absent means the whole proposal; else an array of at most 500
+// item ids (strings), only with "approve"; [] is a rejection. Which ids
+// exist, and whether the tool takes items at all, Gate.Decide checks.
+func decisionItem(id string, d store.ApprovalState, hash string, raw json.RawMessage) (approvals.DecisionItem, error) {
+	it := approvals.DecisionItem{ApprovalID: id, Decision: d, ArgsHash: hash}
+	if len(raw) == 0 || string(raw) == "null" {
+		return it, nil // no selection: the whole call
+	}
+	if d != store.ApprovalApproved {
+		return it, errBadJSON
+	}
+	var list []json.RawMessage
+	if raw[0] != '[' || json.Unmarshal(raw, &list) != nil || len(list) > maxDecisionItems {
+		return it, errBadJSON
+	}
+	it.Partial, it.Items = true, make([]string, 0, len(list))
+	for _, e := range list {
+		v, err := jsonString(e)
+		if err != nil {
+			return it, err
+		}
+		if v == "" || len(v) > 64 {
+			return it, errBadJSON
+		}
+		it.Items = append(it.Items, v)
+	}
+	return it, nil
 }
 
 // parseDecision maps "approve" and "reject" (exactly) to the store states.
@@ -373,7 +414,8 @@ func (s *Server) decide(r *http.Request, p Principal, items []approvals.Decision
 }
 
 // decideApproval is POST /agent-api/v1/approvals/{id}/decision with
-// {"decision":"approve"|"reject","args_hash":"..."}.
+// {"decision":"approve"|"reject","args_hash":"...","items":[...]} (items
+// optional: a partial approval of a tool that takes items).
 func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) error {
 	p, ok := principal(r.Context())
 	if !ok {
@@ -395,6 +437,12 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// the whole body is checked before the approval is looked at: a
+	// malformed selection is always 400
+	di, err := decisionItem(id, decision, hash, body.Items)
+	if err != nil {
+		return err
+	}
 	if err := s.d.Store.View(r.Context(), func(tx store.Tx) error {
 		a, err := tx.GetApproval(p.UserID, id)
 		if err != nil {
@@ -404,7 +452,7 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
-	if err := s.decide(r, p, []approvals.DecisionItem{{ApprovalID: id, Decision: decision, ArgsHash: hash}}); err != nil {
+	if err := s.decide(r, p, []approvals.DecisionItem{di}); err != nil {
 		return err
 	}
 	s.d.Queue.Wake() // the job may be claimable again
@@ -455,7 +503,11 @@ func (s *Server) bulkDecision(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		items = append(items, approvals.DecisionItem{ApprovalID: id, Decision: decision, ArgsHash: hash})
+		di, err := decisionItem(id, decision, hash, it.Items)
+		if err != nil {
+			return err
+		}
+		items = append(items, di)
 		ids = append(ids, id)
 	}
 	if err := s.d.Store.View(r.Context(), func(tx store.Tx) error {

@@ -33,7 +33,7 @@ func TestBeginRefusesAnExecutingApprovalWithoutARecord(t *testing.T) {
 	c := f.approve(as[0])
 	snap := f.approvalOf(as[0].ID) // approved
 	f.move(snap, store.ApprovalApproved, store.ApprovalExecuting)
-	if _, err := f.ex.begin(bg, c, f.jobOf(snap)); !errors.Is(err, ErrTampered) {
+	if _, _, _, err := f.ex.begin(bg, c, f.jobOf(snap)); !errors.Is(err, ErrTampered) {
 		t.Fatalf("err = %v, want ErrTampered", err)
 	}
 	if _, err := f.idem(snap.IdemKey); !errors.Is(err, store.ErrNotFound) {
@@ -47,7 +47,7 @@ func TestBeginRefusesAnApprovalThatIsAlreadyFinal(t *testing.T) {
 	c := f.approve(as[0])
 	snap := f.approvalOf(as[0].ID)
 	f.move(snap, store.ApprovalApproved, store.ApprovalFailed)
-	if _, err := f.ex.begin(bg, c, f.jobOf(snap)); !errors.Is(err, ErrNotApproved) {
+	if _, _, _, err := f.ex.begin(bg, c, f.jobOf(snap)); !errors.Is(err, ErrNotApproved) {
 		t.Fatalf("err = %v, want ErrNotApproved", err)
 	}
 	if _, err := f.idem(snap.IdemKey); !errors.Is(err, store.ErrNotFound) {
@@ -60,12 +60,12 @@ func TestBeginNormalPaths(t *testing.T) {
 	_, as := f.requested(call("c1", "probe.write", `{}`))
 	c := f.approve(as[0])
 	snap := f.approvalOf(as[0].ID)
-	rec, err := f.ex.begin(bg, c, f.jobOf(snap))
+	rec, _, _, err := f.ex.begin(bg, c, f.jobOf(snap))
 	if err != nil || rec != nil || f.approvalOf(snap.ID).State != store.ApprovalExecuting {
 		t.Fatalf("first begin: %v %v", rec, err)
 	}
 	snap.State = store.ApprovalExecuting
-	rec, err = f.ex.begin(bg, c, f.jobOf(snap))
+	rec, _, _, err = f.ex.begin(bg, c, f.jobOf(snap))
 	if err != nil || rec == nil || rec.State != store.IdemStarted {
 		t.Fatalf("recovery begin: %v %v", rec, err)
 	}
@@ -233,7 +233,7 @@ func TestBeginRefusesACollidingOrForeignRecord(t *testing.T) {
 	c := f.approve(as[0])
 	snap := f.approvalOf(as[0].ID) // approved: no record may exist yet
 	f.seedRecord(snap.IdemKey, "probe.write")
-	if _, err := f.ex.begin(bg, c, f.jobOf(snap)); !errors.Is(err, ErrTampered) {
+	if _, _, _, err := f.ex.begin(bg, c, f.jobOf(snap)); !errors.Is(err, ErrTampered) {
 		t.Fatalf("record before a first begin: %v, want ErrTampered", err)
 	}
 	if f.approvalOf(snap.ID).State != store.ApprovalApproved {
@@ -247,7 +247,7 @@ func TestBeginRefusesACollidingOrForeignRecord(t *testing.T) {
 	f2.move(snap2, store.ApprovalApproved, store.ApprovalExecuting)
 	snap2.State = store.ApprovalExecuting
 	f2.seedRecord(snap2.IdemKey, "probe.read")
-	if _, err := f2.ex.begin(bg, c2, f2.jobOf(snap2)); !errors.Is(err, ErrTampered) {
+	if _, _, _, err := f2.ex.begin(bg, c2, f2.jobOf(snap2)); !errors.Is(err, ErrTampered) {
 		t.Fatalf("record of another tool: %v, want ErrTampered", err)
 	}
 }

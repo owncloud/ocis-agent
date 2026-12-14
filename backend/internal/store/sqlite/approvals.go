@@ -15,17 +15,18 @@ const (
 	maxApprovalLimit     = 500
 
 	approvalColumns = `id, user_id, job_id, call_id, tool, risk, args, args_hash, target_etag, rationale, preview,
-	idem_key, state, requested_at, expires_at, decided_by, decided_at, executed_at, result, acknowledged_at, acknowledged_by`
+	idem_key, state, requested_at, expires_at, decided_by, decided_at, executed_at, result, acknowledged_at, acknowledged_by,
+	approved_args, approved_args_hash, approved_idem_key`
 )
 
 func scanApproval(row scanner) (store.Approval, error) {
 	var a store.Approval
-	var args, preview, state, result string
+	var args, preview, state, result, approved string
 	var requested, expires int64
 	var decided, executed, acked sql.NullInt64
 	if err := row.Scan(&a.ID, &a.UserID, &a.JobID, &a.CallID, &a.Tool, &a.Risk, &args, &a.ArgsHash, &a.TargetETag,
 		&a.Rationale, &preview, &a.IdemKey, &state, &requested, &expires, &a.DecidedBy, &decided, &executed, &result,
-		&acked, &a.AcknowledgedBy); err != nil {
+		&acked, &a.AcknowledgedBy, &approved, &a.ApprovedArgsHash, &a.ApprovedIdemKey); err != nil {
 		return store.Approval{}, err
 	}
 	a.Args = json.RawMessage(args)
@@ -46,6 +47,9 @@ func scanApproval(row scanner) (store.Approval, error) {
 	if acked.Valid {
 		k := fromMS(acked.Int64)
 		a.AcknowledgedAt = &k
+	}
+	if approved != "" {
+		a.ApprovedArgs = json.RawMessage(approved)
 	}
 	return a, nil
 }
@@ -82,8 +86,9 @@ func (t *tx) InsertApproval(a store.Approval, fence int64) (store.Approval, erro
 	a.ExpiresAt = fromMS(ms(a.ExpiresAt))
 	a.DecidedBy, a.DecidedAt, a.ExecutedAt, a.Result = "", nil, nil, nil
 	a.AcknowledgedAt, a.AcknowledgedBy = nil, ""
+	a.ApprovedArgs, a.ApprovedArgsHash, a.ApprovedIdemKey = nil, "", ""
 	_, err := t.q.ExecContext(t.ctx,
-		`INSERT INTO approvals(`+approvalColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,'',NULL,'')`,
+		`INSERT INTO approvals(`+approvalColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,'',NULL,'','','','')`,
 		a.ID, a.UserID, a.JobID, a.CallID, a.Tool, a.Risk, string(a.Args), a.ArgsHash, a.TargetETag, a.Rationale,
 		string(a.Preview), a.IdemKey, string(a.State), ms(a.RequestedAt), ms(a.ExpiresAt), a.DecidedBy)
 	switch {
@@ -197,7 +202,7 @@ func (t *tx) ListApprovalsToVerify(userID string, f store.ApprovalFilter, maxSca
 		return nil, nil, err
 	}
 	rows, err := t.q.QueryContext(t.ctx,
-		`SELECT id, requested_at, ifnull(length(CAST(args AS BLOB)), 0) + ifnull(length(CAST(preview AS BLOB)), 0), state, result`+
+		`SELECT id, requested_at, ifnull(length(CAST(args AS BLOB)), 0) + ifnull(length(CAST(preview AS BLOB)), 0) + ifnull(length(CAST(approved_args AS BLOB)), 0) + ifnull(length(CAST(result AS BLOB)), 0) + ifnull(length(CAST(target_etag AS BLOB)), 0) + ifnull(length(CAST(rationale AS BLOB)), 0), state, result`+
 			query+` LIMIT ?`, append(args, maxScan)...)
 	if err != nil {
 		return nil, nil, err
@@ -272,10 +277,11 @@ func (t *tx) queryApprovals(tail string, args []any) ([]store.Approval, error) {
 }
 
 // approvalsWithin returns the ids of the rows of the list query (FROM ...
-// LIMIT tail) until their args and preview reach budget bytes.
+// LIMIT tail) until their large columns (args, preview, approved_args,
+// result, target_etag and rationale) reach budget bytes.
 func (t *tx) approvalsWithin(tail string, args []any, budget int64) ([]any, error) {
 	rows, err := t.q.QueryContext(t.ctx,
-		`SELECT id, ifnull(length(CAST(args AS BLOB)), 0) + ifnull(length(CAST(preview AS BLOB)), 0)`+tail, args...)
+		`SELECT id, ifnull(length(CAST(args AS BLOB)), 0) + ifnull(length(CAST(preview AS BLOB)), 0) + ifnull(length(CAST(approved_args AS BLOB)), 0) + ifnull(length(CAST(result AS BLOB)), 0) + ifnull(length(CAST(target_etag AS BLOB)), 0) + ifnull(length(CAST(rationale AS BLOB)), 0)`+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -331,6 +337,35 @@ func (t *tx) DecideApproval(userID, id string, decision store.ApprovalState, dec
 	if decision != store.ApprovalApproved && decision != store.ApprovalRejected {
 		return store.Approval{}, store.Invalid("a decision must be approved or rejected, got %q", decision)
 	}
+	return t.decide(userID, id, decision, decidedBy, argsHash, nil)
+}
+
+// ApprovalDecidable implements store.Tx.
+func (t *tx) ApprovalDecidable(userID, id string) error {
+	a, err := t.GetApproval(userID, id)
+	switch {
+	case err != nil:
+		return err
+	case a.State != store.ApprovalPending:
+		return fmt.Errorf("%w: approval is %s", store.ErrConflict, a.State)
+	case !t.now().Before(a.ExpiresAt):
+		return store.ErrExpired
+	}
+	return nil
+}
+
+// DecideApprovalSubset implements store.Tx.
+func (t *tx) DecideApprovalSubset(userID, id, decidedBy, argsHash string, sub store.ApprovedSubset) (store.Approval, error) {
+	switch {
+	case len(sub.Args) == 0 || !json.Valid(sub.Args):
+		return store.Approval{}, store.Invalid("the approved arguments must be valid JSON")
+	case sub.ArgsHash == "" || sub.IdemKey == "":
+		return store.Approval{}, store.Invalid("the approved arguments need a hash and an idempotency key")
+	}
+	return t.decide(userID, id, store.ApprovalApproved, decidedBy, argsHash, &sub)
+}
+
+func (t *tx) decide(userID, id string, decision store.ApprovalState, decidedBy, argsHash string, sub *store.ApprovedSubset) (store.Approval, error) {
 	if decidedBy == "" {
 		return store.Approval{}, store.Invalid("a decision needs to record who decided")
 	}
@@ -348,10 +383,18 @@ func (t *tx) DecideApproval(userID, id string, decision store.ApprovalState, dec
 	if argsHash != a.ArgsHash {
 		return store.Approval{}, store.Invalid("the arguments hash does not match the approval")
 	}
+	var subArgs, subHash, subKey string
+	if sub != nil {
+		if sub.ArgsHash == a.ArgsHash || sub.IdemKey == a.IdemKey {
+			return store.Approval{}, store.Invalid("a partial approval needs arguments other than the original")
+		}
+		subArgs, subHash, subKey = string(sub.Args), sub.ArgsHash, sub.IdemKey
+	}
 	res, err := t.q.ExecContext(t.ctx,
-		`UPDATE approvals SET state = ?, decided_by = ?, decided_at = ?
+		`UPDATE approvals SET state = ?, decided_by = ?, decided_at = ?,
+		     approved_args = ?, approved_args_hash = ?, approved_idem_key = ?
 		 WHERE id = ? AND user_id = ? AND state = 'pending'`,
-		string(decision), decidedBy, ms(now), id, userID)
+		string(decision), decidedBy, ms(now), subArgs, subHash, subKey, id, userID)
 	if err != nil {
 		return store.Approval{}, err
 	}
@@ -361,6 +404,9 @@ func (t *tx) DecideApproval(userID, id string, decision store.ApprovalState, dec
 	a.State, a.DecidedBy = decision, decidedBy
 	decidedAt := fromMS(ms(now))
 	a.DecidedAt = &decidedAt
+	if sub != nil {
+		a.ApprovedArgs, a.ApprovedArgsHash, a.ApprovedIdemKey = json.RawMessage(subArgs), subHash, subKey
+	}
 	return a, nil
 }
 

@@ -3,9 +3,11 @@ package approvals
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/owncloud/ocis-agent/backend/internal/audit"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
+	"github.com/owncloud/ocis-agent/backend/internal/tools"
 )
 
 // ErrJobEnded means the approval's job is already finished (cancelled, failed
@@ -15,10 +17,18 @@ var ErrJobEnded = errors.New("approvals: the job has ended; the approval can no 
 // DecisionItem is the user's decision on one approval. ArgsHash must be the
 // hash the user was shown; a mismatch means the approval changed and the
 // client must reload.
+//
+// Partial approves only the items with the ids in Items (for tools that
+// implement tools.Subsetter): ArgsHash still binds the decision to the
+// whole proposal the user saw, and the subset, its hash and its key are
+// built through the tool and stored beside it. A partial decision must be
+// approved; no items is a rejection, every item a plain approval.
 type DecisionItem struct {
 	ApprovalID string
 	Decision   store.ApprovalState // approved or rejected
 	ArgsHash   string
+	Partial    bool
+	Items      []string
 }
 
 // Decide records the user's decisions in one transaction: for every item it
@@ -40,8 +50,9 @@ func (g *Gate) Decide(ctx context.Context, userID, decidedBy string, items []Dec
 		}
 	}
 	var out []store.Approval
+	var tampered *store.Approval // the approval whose stored arguments failed verification
 	err := g.st.InTx(ctx, func(tx store.Tx) error {
-		out = out[:0]
+		out, tampered = out[:0], nil
 		seen := map[string]bool{}
 		var jobs []string
 		for _, it := range items {
@@ -56,13 +67,16 @@ func (g *Gate) Decide(ctx context.Context, userID, decidedBy string, items []Dec
 			if job.State.Terminal() {
 				return ErrJobEnded
 			}
-			a, err := tx.DecideApproval(userID, it.ApprovalID, it.Decision, decidedBy, it.ArgsHash)
+			a, detail, err := g.decideOne(tx, userID, decidedBy, cur, it)
+			if errors.Is(err, ErrTampered) {
+				tampered = &cur
+			}
 			if err != nil {
 				return err
 			}
 			if err := g.event(tx, audit.Event{
 				UserID: userID, JobID: a.JobID, Kind: audit.KindApprovalDecided, Tool: a.Tool, Risk: a.Risk,
-				ArgsHash: a.ArgsHash, Cred: "oidc", Outcome: string(a.State), Detail: "approval=" + a.ID,
+				ArgsHash: a.ArgsHash, Cred: "oidc", Outcome: string(a.State), Detail: detail,
 			}); err != nil {
 				return err
 			}
@@ -79,10 +93,87 @@ func (g *Gate) Decide(ctx context.Context, userID, decidedBy string, items []Dec
 		}
 		return nil
 	})
+	if tampered != nil {
+		// nothing was decided; record the refusal like the runner does
+		if aerr := g.st.InTx(context.WithoutCancel(ctx), func(tx store.Tx) error {
+			return g.event(tx, audit.Event{
+				UserID: userID, JobID: tampered.JobID, Kind: audit.KindTampered, Tool: tampered.Tool, Risk: tampered.Risk,
+				Cred: "oidc", Outcome: "refused", Detail: "approval=" + tampered.ID,
+			})
+		}); aerr != nil {
+			return nil, errors.Join(err, fmt.Errorf("approvals: audit tampered: %w", aerr))
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// decideOne records one decision in tx and returns the approval and the
+// detail of its audit event. A partial decision builds the subset through
+// the tool (pure, no I/O) from the stored arguments.
+func (g *Gate) decideOne(tx store.Tx, userID, decidedBy string, cur store.Approval, it DecisionItem) (store.Approval, string, error) {
+	detail := "approval=" + cur.ID
+	if !it.Partial {
+		a, err := tx.DecideApproval(userID, it.ApprovalID, it.Decision, decidedBy, it.ArgsHash)
+		return a, detail, err
+	}
+	// first the errors of a plain decision (the store's state and expiry
+	// checks, with its clock), so a decided or expired approval answers as
+	// documented whatever the request names
+	if err := tx.ApprovalDecidable(userID, it.ApprovalID); err != nil {
+		return store.Approval{}, "", err
+	}
+	if it.Decision != store.ApprovalApproved {
+		return store.Approval{}, "", store.Invalid("only an approval can name items")
+	}
+	tool, ok := g.reg.Get(cur.Tool)
+	if !ok {
+		return store.Approval{}, "", store.Invalid("this action cannot be approved in part")
+	}
+	if _, ok := tool.(tools.Subsetter); !ok {
+		return store.Approval{}, "", store.Invalid("this action cannot be approved in part")
+	}
+	if cur.ArgsHash != it.ArgsHash {
+		// before parsing anything: the store reports a stale hash
+		a, err := tx.DecideApproval(userID, it.ApprovalID, it.Decision, decidedBy, it.ArgsHash)
+		return a, detail, err
+	}
+	// the stored arguments must be the ones hashed and keyed at request
+	// time, as Run checks before executing: a subset of anything else is
+	// never built
+	if h, err := tools.ArgsHash(cur.Args); err != nil || h != cur.ArgsHash {
+		return store.Approval{}, "", fmt.Errorf("%w: arguments hash", ErrTampered)
+	}
+	if tools.IdemKey(cur.JobID, cur.CallID, cur.ArgsHash) != cur.IdemKey {
+		return store.Approval{}, "", fmt.Errorf("%w: idempotency key", ErrTampered)
+	}
+	all, err := tool.(tools.Subsetter).ItemIDs(cur.Args)
+	if err != nil {
+		return store.Approval{}, "", fmt.Errorf("%w: the stored arguments have no valid items", ErrTampered)
+	}
+	if len(it.Items) == 0 {
+		// nothing ticked: the user rejected the whole proposal
+		a, err := tx.DecideApproval(userID, it.ApprovalID, store.ApprovalRejected, decidedBy, it.ArgsHash)
+		return a, detail + fmt.Sprintf(" approved_items=0 unticked_items=%d", len(all)), err
+	}
+	sub, err := tools.SubsetCall(tool, cur.JobID, cur.CallID, cur.Args, it.Items)
+	switch {
+	case errors.Is(err, tools.ErrInconsistentSelection):
+		return store.Approval{}, "", err
+	case err != nil:
+		return store.Approval{}, "", store.Invalid("the selection of items is invalid")
+	}
+	detail += fmt.Sprintf(" approved_items=%d unticked_items=%d", sub.Approved, sub.Total-sub.Approved)
+	if sub.Approved == sub.Total {
+		a, err := tx.DecideApproval(userID, it.ApprovalID, store.ApprovalApproved, decidedBy, it.ArgsHash)
+		return a, detail, err
+	}
+	a, err := tx.DecideApprovalSubset(userID, it.ApprovalID, decidedBy, it.ArgsHash, store.ApprovedSubset{
+		Args: sub.Args, ArgsHash: sub.ArgsHash, IdemKey: sub.IdemKey,
+	})
+	return a, detail + " approved_hash=" + sub.ArgsHash, err
 }
 
 // Acknowledge records that the user checked the uncertain outcome of an

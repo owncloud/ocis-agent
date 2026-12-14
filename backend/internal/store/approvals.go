@@ -88,16 +88,65 @@ type Approval struct {
 	// state nor the result.
 	AcknowledgedAt *time.Time
 	AcknowledgedBy string
+	// ApprovedArgs, ApprovedArgsHash and ApprovedIdemKey are set by a
+	// partial approval (DecideApprovalSubset): the subset of Args the user
+	// approved, which is what executes. Args, ArgsHash and IdemKey stay the
+	// proposal the user was shown. All three are empty otherwise.
+	ApprovedArgs     json.RawMessage
+	ApprovedArgsHash string
+	ApprovedIdemKey  string
+}
+
+// ApprovedSubset is what a partial approval stores: the approved subset of
+// the arguments, its hash and its idempotency key (all computed by
+// internal/tools).
+type ApprovedSubset struct {
+	Args     json.RawMessage
+	ArgsHash string
+	IdemKey  string
+}
+
+// Partial reports an approval the user approved in part.
+func (a Approval) Partial() bool { return a.ApprovedArgsHash != "" }
+
+// ExecArgs are the arguments that execute: the approved subset of a partial
+// approval, else Args.
+func (a Approval) ExecArgs() json.RawMessage {
+	if a.Partial() {
+		return a.ApprovedArgs
+	}
+	return a.Args
+}
+
+// ExecArgsHash is the hash of ExecArgs.
+func (a Approval) ExecArgsHash() string {
+	if a.Partial() {
+		return a.ApprovedArgsHash
+	}
+	return a.ArgsHash
+}
+
+// ExecIdemKey is the idempotency key of the execution of ExecArgs.
+func (a Approval) ExecIdemKey() string {
+	if a.Partial() {
+		return a.ApprovedIdemKey
+	}
+	return a.IdemKey
 }
 
 // RecordedOutcome is a stored approval result (Approval.Result), as the
-// executor writes it: {"outcome","result":{"summary","blocks","diff"},
-// "reason"}. Every reader decodes it with DecodeOutcome, so all agree on
+// executor writes it: {"outcome","result":{"summary","blocks","diff",
+// "items"},"reason"}. Every reader decodes it with DecodeOutcome, so all agree on
 // what is readable.
 type RecordedOutcome struct {
 	Outcome string         `json:"outcome"`
 	Result  *OutcomeResult `json:"result"`
 	Reason  string         `json:"reason"`
+	// Stopped: a done call with items that was stopped between its items
+	// (kill switch, a cancelled or ended job, a lost lease, proactive work
+	// off, or a pause suspended for too long); the items not run are
+	// skipped in Result.Items.
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // OutcomeResult is the tool result of a done outcome (tools.Result).
@@ -105,6 +154,26 @@ type OutcomeResult struct {
 	Summary string         `json:"summary"`
 	Blocks  []OutcomeBlock `json:"blocks"`
 	Diff    string         `json:"diff"`
+	Items   []OutcomeItem  `json:"items"`
+}
+
+// OutcomeItem is the record of one item of a call with items
+// (tools.ItemRecord): op, paths, ETag before and after, trash key,
+// status (done, skipped, failed or unknown), reason and observed.
+type OutcomeItem struct {
+	ID         string `json:"id"`
+	Op         string `json:"op"`
+	Path       string `json:"path,omitempty"`
+	From       string `json:"from,omitempty"`
+	To         string `json:"to,omitempty"`
+	ETagBefore string `json:"etag_before,omitempty"`
+	ETagAfter  string `json:"etag_after,omitempty"`
+	TrashKey   string `json:"trash_key,omitempty"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason,omitempty"`
+	// Observed: done because the target state was found, not performed by
+	// this attempt (an earlier attempt's work or the user's).
+	Observed bool `json:"observed,omitempty"`
 }
 
 // OutcomeBlock is one untrusted block of a tool result (tools.Block).
@@ -161,8 +230,8 @@ type ApprovalFilter struct {
 	// the list order (requested_at DESC, id DESC): keyset pagination with
 	// the RequestedAt and ID of the previous page's last approval.
 	Before *PageKey
-	// MaxBytes, if > 0, ends the list once the rows' Args and Preview
-	// together reach this many bytes (the row that reaches it is included,
+	// MaxBytes, if > 0, ends the list once the rows' Args, ApprovedArgs,
+	// Preview, Result, TargetETag and Rationale together reach this many bytes (the row that reaches it is included,
 	// so at least one row is returned): a list of approvals, whose arguments
 	// can be up to 2 MiB each, stays within the budget plus one row. The
 	// rows past the budget are never loaded. < 0 is ErrInvalid.

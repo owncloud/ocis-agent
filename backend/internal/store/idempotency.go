@@ -31,4 +31,15 @@ type IdemRecord struct {
 	StartedAt  time.Time
 	FinishedAt *time.Time
 	Result     json.RawMessage
+	// Suspended: the started call stopped cleanly between two of its steps
+	// (a pause) and its worker recorded that under the job's lease, after
+	// the call returned: no request of it is in flight, so the next claim
+	// may resume it at once. Result then holds the partial result.
+	Suspended bool
+	// SettleUntil (zero: none) holds a started record of a still-active job
+	// back: an executor that finds such a record of an earlier claim waits
+	// until then before reconciling it, so the previous worker has stopped
+	// unless its process stalled between its lease check and sending
+	// (DeferIdempotent).
+	SettleUntil time.Time
 }

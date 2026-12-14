@@ -84,6 +84,18 @@ type Env struct {
 	// lists only these (arguments can only narrow them).
 	WatchFolders []string
 	Limits       Limits
+	// Stopped, if not nil, is asked by a long call (files.reorganize)
+	// before each of its steps: a non-nil error stops the call there
+	// (ErrStopped). The runner supplies it (kill switch, pause, proactive
+	// work off, the job's lease) and throttles it, so it is cheap to call.
+	Stopped func(ctx context.Context) error
+	// Guard, if not nil, is asked right before every changing request of a
+	// long call (files.reorganize: MKCOL, MOVE, DELETE), unthrottled: a
+	// non-nil error stops the call before that request (ErrStopped). The
+	// runner supplies the lease check (failing closed on a read error), so
+	// a worker that lost the job has at most the request it already sent in
+	// flight.
+	Guard func(ctx context.Context) error
 }
 
 func (e Env) limits() Limits { return e.Limits.withDefaults() }
@@ -107,6 +119,9 @@ type Result struct {
 	Summary string  `json:"summary"`
 	Blocks  []Block `json:"blocks,omitempty"`
 	Diff    string  `json:"diff,omitempty"`
+	// Items holds one record per item of a call with items
+	// (files.reorganize), also when its outcome is unknown.
+	Items []ItemRecord `json:"items,omitempty"`
 }
 
 // PreviewDoc is what the approval UI shows for a call, computed from the
@@ -139,6 +154,22 @@ func (p PreviewDoc) prepared(targetETag string) (Prepared, error) {
 type ExecInfo struct {
 	IdemKey    string
 	TargetETag string // the approved target ETag; empty when the tool has none
+	// Resume is set when the executor runs the call again because Reconcile
+	// said Retry: an earlier attempt of the same call may have done part of
+	// it, so a tool with items may take state it finds as done (recorded as
+	// observed). A first attempt never claims what it did not perform.
+	Resume bool
+	// Prior holds the item records a suspended attempt left (a clean stop
+	// between items: a pause, a failed lease read, the end of the context):
+	// an item with a definite record there (done, performed or observed,
+	// failed, or a skip that attempt decided) is not run again; only its
+	// status, reason, ETag after and observed flag are taken over onto the
+	// item's own record, also for items after a stop (they need no
+	// request). A resume of a suspension runs with the Resume of the
+	// attempt that was suspended (true for a suspended retry); a retry
+	// after a Retry verdict gets the definite records of the attempts
+	// before it as Prior too.
+	Prior []ItemRecord
 }
 
 // ReconState is the verdict of Reconcile.
@@ -178,6 +209,21 @@ type Tool interface {
 	Prepare(ctx context.Context, env Env, args json.RawMessage) (Prepared, error)
 	// Execute performs the call with the stored arguments.
 	Execute(ctx context.Context, env Env, args json.RawMessage, info ExecInfo) (Result, error)
+}
+
+// MultiRequest is implemented by a tool whose one call sends several
+// changing requests (files.reorganize). The executor always holds back a
+// record of such a call that an earlier claim left; a record of any other
+// call only while it is younger than the reclaim window.
+type MultiRequest interface {
+	MultiRequest() bool
+}
+
+// IsMultiRequest reports whether one call of t may send several changing
+// requests.
+func IsMultiRequest(t Tool) bool {
+	m, ok := t.(MultiRequest)
+	return ok && m.MultiRequest()
 }
 
 // Reconciler is implemented by every tool with side effects: after a crash

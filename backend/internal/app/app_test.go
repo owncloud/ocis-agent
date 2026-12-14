@@ -590,3 +590,13 @@ func TestTheModelClientGetsTheStreamingSettings(t *testing.T) {
 		t.Errorf("streaming on although the configuration turned it off: %+v", c)
 	}
 }
+
+// The hold of a record a lost worker left covers one request of it in
+// flight: the oCIS client's own per-request timeout plus 15s.
+func TestTheReclaimHoldComesFromTheClientTimeout(t *testing.T) {
+	f := newFixture(t, nil)
+	a := f.build(llmtest.New())
+	if want := a.client.RequestTimeout() + 15*time.Second; a.reclaimSettle != want || want != 45*time.Second {
+		t.Errorf("reclaim settle %v, want %v (45s)", a.reclaimSettle, want)
+	}
+}

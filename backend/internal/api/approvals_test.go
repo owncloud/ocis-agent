@@ -94,7 +94,7 @@ func (s *stack) decide(login, id, body string) *httptest.ResponseRecorder {
 var approvalKeys = []string{
 	"id", "job_id", "call_id", "tool", "risk", "args", "args_hash", "target_etag", "rationale", "preview", "state",
 	"requested_at", "expires_at", "decided_by", "decided_at", "executed_at", "outcome", "job_ended", "needs_verification",
-	"acknowledged_at", "acknowledged_by",
+	"acknowledged_at", "acknowledged_by", "approved_args", "approved_args_hash",
 }
 
 const secretArgs = `{"content":"SECRET-ARGS-CONTENT","path":"/notes/SECRET-ARGS-PATH.txt"}`

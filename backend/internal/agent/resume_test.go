@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/owncloud/ocis-agent/backend/internal/llm"
 	"github.com/owncloud/ocis-agent/backend/internal/llm/llmtest"
@@ -120,12 +121,14 @@ func TestAnInterruptedExecutionIsReconciledOnTheNextRun(t *testing.T) {
 		t.Fatalf("idempotency = %s, want started", rec.State)
 	}
 
-	c := f.takeover()
-	if err := f.runner().Run(bg, c); err != nil {
+	// the record is older than the reclaim window (a single request has
+	// returned by then): the takeover reconciles it at once, no requeue
+	runs := f.job().Runs
+	if err := f.runner().Run(bg, f.takeover()); err != nil {
 		t.Fatal(err)
 	}
-	if f.job().State != store.JobSucceeded {
-		t.Fatalf("job = %+v", f.job())
+	if j := f.job(); j.State != store.JobSucceeded || j.Runs != runs+1 {
+		t.Fatalf("job = %s, runs %d, want succeeded at the first claim after %d", j.State, j.Runs, runs)
 	}
 	if n := f.modifying("/a.txt"); n != 1 {
 		t.Errorf("the file was written %d times, want 1", n)
@@ -327,5 +330,55 @@ func TestACrashAfterTheLimitTurnDoesNotRunItsCalls(t *testing.T) {
 	}
 	if len(toolMessages(f.checkpoint().Messages)) != 0 || len(p.Requests()) != 0 {
 		t.Error("no tool result and no model call past the limit")
+	}
+}
+
+// A memory write (RunAuto) whose response was lost when the run stopped is
+// held back on a takeover while its record is younger than the reclaim
+// window, like an approved call: the job is requeued for the rest of the
+// window, not failed through the error backoff, and the claim after it
+// reconciles the write instead of repeating it.
+func TestATakenOverMemoryWriteIsHeldBackThenReconciled(t *testing.T) {
+	f := newFixture(t)
+	const file = memDir + "notes/n.md"
+	p := llmtest.New(
+		llmtest.Calls(1, 1, tc("m", "memory.write", `{"name":"notes/n.md","content":"remember this\n"}`)),
+		llmtest.Say("ok", 1, 1),
+	)
+	f.provider = p
+	f.enqueue("remember")
+	lost := f.fake.LoseResponse("PUT", "/remote.php/dav/spaces/"+drive+file, 1)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	go func() {
+		select {
+		case <-lost:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	c := f.claim()
+	f.clk.Advance(110 * time.Second) // the write starts shortly before the lease (2m) runs out
+	if err := f.runner().Run(ctx, c); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := f.runner().Run(bg, f.takeoverIn(15*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if j := f.job(); j.State != store.JobQueued || !j.NotBefore.Equal(f.clk.Now().Add(30*time.Second)) {
+		t.Fatalf("the young record was not held back: job %s, not before %v", j.State, j.NotBefore)
+	}
+	f.clk.Advance(30 * time.Second)
+	if err := f.runner().Run(bg, f.claim()); err != nil {
+		t.Fatal(err)
+	}
+	if f.job().State != store.JobSucceeded {
+		t.Fatalf("job = %+v", f.job())
+	}
+	if n := f.modifying(file); n != 1 {
+		t.Errorf("the memory file was written %d times, want 1", n)
+	}
+	if n := f.executes("memory.write"); n != 1 {
+		t.Errorf("the memory write was executed %d times, want 1", n)
 	}
 }

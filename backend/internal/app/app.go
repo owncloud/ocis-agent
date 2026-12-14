@@ -125,6 +125,7 @@ type App struct {
 	apiHandler http.Handler
 
 	retrySettle          time.Duration
+	reclaimSettle        time.Duration
 	shutdownRequeueDelay time.Duration
 }
 
@@ -192,7 +193,16 @@ func Build(ctx context.Context, cfg config.Config, st store.Store, opts Options)
 	if a.shutdownRequeueDelay < a.retrySettle {
 		return nil, errors.New("app: the shutdown requeue delay must be at least the retry settle time")
 	}
-	acfg := approvals.Config{ApprovalTTL: cfg.Process.ApprovalTTL, RetrySettle: a.retrySettle, Now: a.now}
+	// ReclaimSettle: a worker that lost its job checks the lease right
+	// before every changing request, so at most one of them is in flight
+	// after the new claim; hold its record back for the client's request
+	// timeout + 15s
+	a.reclaimSettle = a.client.RequestTimeout() + 15*time.Second
+	acfg := approvals.Config{ApprovalTTL: cfg.Process.ApprovalTTL, RetrySettle: a.retrySettle,
+		// a long call of an ended job stops at the latest when its worker
+		// counts the lease lost, a whole LeaseTTL after its last renewal
+		EndedSettle:   a.retrySettle + cfg.Agent.LeaseTTL + time.Minute,
+		ReclaimSettle: a.reclaimSettle, Now: a.now}
 	if a.gate, err = approvals.NewGate(st, a.registry, acfg); err != nil {
 		return nil, fmt.Errorf("app: approvals gate: %w", err)
 	}

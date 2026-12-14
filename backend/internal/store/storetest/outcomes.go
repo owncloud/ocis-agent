@@ -27,5 +27,9 @@ var StoredResults = []string{
 	`{"outcome":"done","result":{"blocks":[{"content":1}]}}`,
 	`{"outcome":"done","reason":7}`,
 	`{"Outcome":"unknown","outcome":"done"}`,
+	`{"outcome":"unknown","result":{"summary":"s","items":[{"id":"1","op":"move","from":"/a","to":"/b","etag_before":"e","status":"done"}]}}`,
+	`{"outcome":"done","result":{"items":[{"id":"1","op":"trash","path":"/a","status":"skipped","reason":"r"}]}}`,
+	`{"outcome":"done","result":{"items":5}}`,
+	`{"outcome":"done","result":{"items":[{"status":1}]}}`,
 	`{broken`,
 }

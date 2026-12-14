@@ -216,18 +216,58 @@ func runPages2(t *testing.T, f Factory) {
 		}
 	})
 
+	t.Run("approval lists count the target etag and the rationale in the byte budget", func(t *testing.T) {
+		st, clk := open(t, f)
+		c := runningFor(t, st, "u1")
+		var ids []string
+		for i := range 3 {
+			a := approvalFor(c, clk, fmt.Sprint("t", i))
+			a.TargetETag = strings.Repeat("e", 3000)
+			a.Rationale = strings.Repeat("r", 900)
+			ids = append([]string{putApproval(t, st, c, a).ID}, ids...)
+			clk.Advance(time.Second)
+		}
+		got := approvalIDs(listApprovalsF(t, st, "u1", store.ApprovalFilter{MaxBytes: 3900}))
+		if !equal(got, ids[:1]) {
+			t.Errorf("budget of one etag and rationale = %d rows, want 1", len(got))
+		}
+	})
+
+	t.Run("approval lists count the stored result in the byte budget", func(t *testing.T) {
+		st, clk := open(t, f)
+		c := runningFor(t, st, "u1")
+		big := `{"outcome":"done","result":{"summary":"` + strings.Repeat("r", 4000) + `"}}`
+		var ids []string // newest first after the loop
+		for i := range 3 {
+			a := settledApproval(t, st, clk, c, fmt.Sprint("r", i), store.ApprovalExecuted, big)
+			ids = append([]string{a.ID}, ids...)
+			clk.Advance(time.Second)
+		}
+		// args and preview alone are far below 4000 bytes a row
+		got := approvalIDs(listApprovalsF(t, st, "u1", store.ApprovalFilter{MaxBytes: int64(len(big))}))
+		if !equal(got, ids[:1]) {
+			t.Errorf("budget of one result = %d rows, want 1", len(got))
+		}
+		got = approvalIDs(listApprovalsF(t, st, "u1", store.ApprovalFilter{MaxBytes: int64(2*len(big)) + 1}))
+		if !equal(got, ids[:2]) {
+			t.Errorf("budget of two results = %d rows, want 2", len(got))
+		}
+	})
+
 	t.Run("approval lists stop at a byte budget of args and preview", func(t *testing.T) {
 		st, clk := open(t, f)
 		c := runningFor(t, st, "u1")
 		var ids []string // newest first after the loop
+		extra := 0       // the target etag and rationale of approvalFor count too
 		for i := range 5 {
 			a := approvalFor(c, clk, fmt.Sprint(i))
 			a.Args = json.RawMessage(`{"path":"/` + strings.Repeat("x", 1000) + `"}`) // ~1 KiB
 			a.Preview = json.RawMessage(`{}`)
+			extra = len(a.TargetETag) + len(a.Rationale)
 			ids = append([]string{putApproval(t, st, c, a).ID}, ids...)
 			clk.Advance(time.Second)
 		}
-		size := len(`{"path":"/`+strings.Repeat("x", 1000)+`"}`) + len(`{}`)
+		size := len(`{"path":"/`+strings.Repeat("x", 1000)+`"}`) + len(`{}`) + extra
 		for _, tc := range []struct {
 			budget int64
 			want   int

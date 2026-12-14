@@ -18,9 +18,13 @@ import (
 // ownWriteTimeout bounds each check around an approved write;
 // ownWriteEndedBudget bounds the whole hook once the job's context ended (it
 // must not use up the shutdown margin).
+// ownWriteRunningTTL bounds a mark while its call runs, in case the hook is
+// never called (the runner always calls it; a call ends with its job's
+// context, a lost lease included).
 const (
 	ownWriteTimeout     = 15 * time.Second
 	ownWriteEndedBudget = 3 * time.Second
+	ownWriteRunningTTL  = 2 * time.Hour
 )
 
 // OwnWritesConfig holds the waits after an approved write. Zero values take
@@ -36,6 +40,17 @@ type OwnWritesConfig struct {
 	MaxWait time.Duration
 	// Poll is the pause between two postprocessing checks (default 200ms).
 	Poll time.Duration
+	// MaxWindow is the longest write window of a call of several requests
+	// (BeforeWrite's multi, tools.IsMultiRequest) that is rebaselined
+	// (default 60s); a single write is rebaselined however long. The window runs from BeforeWrite to the last stat of the settle
+	// (a user edit anywhere in it would be absorbed): it is checked when the
+	// call ends and again after the settle, so it never exceeds MaxWindow,
+	// although the call plus the settle may take up to MaxWindow + MaxWait
+	// + Settle before the second check gives up. A longer one (a big
+	// reorganization) is not: a user edit made in it would be absorbed, so
+	// the poll sees the change instead (one follow-up review, possibly
+	// redundant, is the accepted cost; a missed user edit is not).
+	MaxWindow time.Duration
 }
 
 func (c OwnWritesConfig) withDefaults() OwnWritesConfig {
@@ -47,6 +62,9 @@ func (c OwnWritesConfig) withDefaults() OwnWritesConfig {
 	}
 	if c.Poll <= 0 {
 		c.Poll = 200 * time.Millisecond
+	}
+	if c.MaxWindow <= 0 {
+		c.MaxWindow = time.Minute
 	}
 	return c
 }
@@ -73,10 +91,14 @@ func (c OwnWritesConfig) withDefaults() OwnWritesConfig {
 // event, cannot record the write as a change. A mark ends with the hook or,
 // if the hook never runs, after markTTL.
 type OwnWrites struct {
-	st      store.Store
-	report  func(ctx context.Context, userID string) error
-	cfg     OwnWritesConfig
-	markTTL time.Duration
+	st     store.Store
+	report func(ctx context.Context, userID string) error
+	cfg    OwnWritesConfig
+	// runningTTL bounds a mark while the call runs (a reorganization of
+	// hundreds of items may take many minutes); markTTL bounds it from the
+	// start of the hook.
+	runningTTL time.Duration
+	markTTL    time.Duration
 
 	mu    sync.Mutex
 	marks map[string]map[string]int64 // user, folder: write id
@@ -92,13 +114,14 @@ func NewOwnWrites(st store.Store, report func(ctx context.Context, userID string
 	}
 	cfg = cfg.withDefaults()
 	return &OwnWrites{
-		st: st, report: report, cfg: cfg, markTTL: cfg.MaxWait + 3*ownWriteTimeout,
+		st: st, report: report, cfg: cfg, runningTTL: ownWriteRunningTTL, markTTL: cfg.MaxWait + 3*ownWriteTimeout,
 		marks: map[string]map[string]int64{}, ends: map[int64]time.Time{},
 	}, nil
 }
 
 // Writing reports whether the agent is writing into the user's watch folder
-// (between BeforeWrite and the end of its hook, at most markTTL).
+// (between BeforeWrite and the end of its hook: at most runningTTL while the
+// call runs, then at most markTTL).
 func (o *OwnWrites) Writing(userID, folder string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -123,8 +146,17 @@ func (o *OwnWrites) mark(userID string, folders []string) int64 {
 	for _, f := range folders {
 		o.marks[userID][f] = o.seq
 	}
-	o.ends[o.seq] = time.Now().Add(o.markTTL)
+	o.ends[o.seq] = time.Now().Add(o.runningTTL)
 	return o.seq
+}
+
+// extend gives a live mark markTTL from now (the hook has started).
+func (o *OwnWrites) extend(id int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, ok := o.ends[id]; ok {
+		o.ends[id] = time.Now().Add(o.markTTL)
+	}
 }
 
 func (o *OwnWrites) unmark(userID string, id int64) {
@@ -149,34 +181,42 @@ func (o *OwnWrites) clearLocked(userID string, id int64) {
 
 // BeforeWrite checks the watch folders that contain any of paths (the call's
 // targets: source and destination of a move or copy) and have a stored
-// baseline, for a user with proactive work on. It returns the function to
+// baseline (waits are the paths among them with new content, an upload or
+// a copy's destination (tools.WaitPaths): only those are waited on for
+// postprocessing, so a reorganization of many items costs no request per
+// moved item), for a user with proactive work on. It returns the function to
 // call after the call, with done true only if the write was done, or nil
 // when there is nothing to do; the function must be called (it ends the
 // marks). It talks to oCIS with env's credentials and never changes anything
 // itself. The returned function finishes even when its context has ended (the
 // write is done), but then it does not wait and takes at most a few seconds.
-func (o *OwnWrites) BeforeWrite(ctx context.Context, env tools.Env, paths []string) func(ctx context.Context, done bool) {
+// multi marks a call of several requests: only its window is bounded by
+// MaxWindow.
+func (o *OwnWrites) BeforeWrite(ctx context.Context, env tools.Env, paths, waits []string, multi bool) func(ctx context.Context, done bool) {
 	folders, err := o.folders(ctx, env.UserID, paths)
 	if err != nil || len(folders) == 0 {
 		return nil
 	}
 	id := o.mark(env.UserID, folders)
+	started := time.Now()
 	pre := check(ctx, env, folders)
 	if len(pre) == 0 {
 		o.unmark(env.UserID, id)
 		return nil
 	}
 	var targets []string
-	for _, p := range paths {
+	for _, p := range waits {
 		if slices.ContainsFunc(folders, func(f string) bool { return within(f, p) }) {
 			targets = append(targets, p)
 		}
 	}
 	return func(job context.Context, done bool) {
 		defer o.unmark(env.UserID, id)
-		if !done {
-			return
+		tooLong := func() bool { return multi && time.Since(started) > o.cfg.MaxWindow }
+		if !done || tooLong() {
+			return // not done, or too long a window to tell the user's edits apart
 		}
+		o.extend(id)
 		budget := o.cfg.MaxWait + 2*ownWriteTimeout
 		if job.Err() != nil {
 			budget = ownWriteEndedBudget
@@ -186,6 +226,11 @@ func (o *OwnWrites) BeforeWrite(ctx context.Context, env tools.Env, paths []stri
 		post, unauthorized := o.settled(ctx, job, env, pre, targets)
 		if unauthorized && o.report != nil {
 			_ = o.report(ctx, env.UserID)
+		}
+		if tooLong() {
+			// the settle took the window (a user edit in it is absorbed by
+			// the post stat) past MaxWindow
+			return
 		}
 		moved := map[string]string{}
 		for f, v := range post {
@@ -216,7 +261,7 @@ func (o *OwnWrites) BeforeWrite(ctx context.Context, env tools.Env, paths []stri
 	}
 }
 
-// settled waits until no file among targets is postprocessed any more and
+// settled waits until no uploaded file among targets is postprocessed any more and
 // then returns the folders of pre whose value stayed the same for Settle.
 // Once job has ended it waits no more: a file still processed then skips
 // everything, and the folders are checked twice in a row.

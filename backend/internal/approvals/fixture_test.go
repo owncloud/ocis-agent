@@ -51,6 +51,7 @@ type probe struct {
 	name  string
 	risk  tools.Risk
 	auto  bool
+	multi bool // runs several requests (tools.MultiRequest)
 	prep  func() (tools.Prepared, error)
 	run   func(tools.ExecInfo) (tools.Result, error)
 	recon func(tools.ExecInfo) (tools.Reconciled, error)
@@ -80,6 +81,7 @@ func (p *probe) Name() string            { return p.name }
 func (p *probe) Description() string     { return "probe " + p.name }
 func (p *probe) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
 func (p *probe) AutoAllowed() bool       { return p.auto }
+func (p *probe) MultiRequest() bool      { return p.multi }
 
 func (p *probe) Risk(args json.RawMessage) tools.Risk {
 	p.mu.Lock()
@@ -169,7 +171,9 @@ func newFixture(t *testing.T) *fixture {
 		UserID: userID, DriveID: drive, Creds: ocisclient.AppToken("einstein", "pw"),
 		Files: client, Memory: memory.New(client, st, memory.Limits{}),
 	}
-	cfg := Config{Now: clk.Now}
+	// ReclaimSettle off: most tests re-run a crashed call within one claim;
+	// the hold-back of a reclaimed record has tests of its own
+	cfg := Config{Now: clk.Now, ReclaimSettle: -1}
 	if f.gate, err = NewGate(st, f.reg, cfg); err != nil {
 		t.Fatal(err)
 	}

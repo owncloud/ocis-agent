@@ -1,6 +1,7 @@
 package approvals
 
 import (
+	"context"
 	"errors"
 	"github.com/owncloud/ocis-agent/backend/internal/audit"
 	"github.com/owncloud/ocis-agent/backend/internal/tools"
@@ -286,4 +287,131 @@ func TestTheExecutorRefusesAToolOutsideTheJobsSet(t *testing.T) {
 			t.Errorf("record = %+v %v", r, err)
 		}
 	})
+}
+
+// A call suspended between its items is not resumed once the job's set
+// excludes its tool: nothing more of it runs, and it is settled as stopped
+// with the records of what ran (a stopped first attempt: done, stopped).
+func TestASuspendedCallIsNotResumedOnceTheSetExcludesItsTool(t *testing.T) {
+	f := newFixture(t)
+	p := f.probes["probe.write"]
+	p.run = pausing
+	c, a := approvedWrite(t, f, p)
+	if _, err := f.ex.Run(bg, c, f.env, a.ID); !errors.Is(err, ErrSuspended) {
+		t.Fatalf("run = %v", err)
+	}
+	f.narrow(c, "files.list")
+	out, err := f.ex.Run(bg, c, f.env, a.ID)
+	if err != nil || out.State != OutcomeDone || !out.Stopped || len(out.Result.Items) != 2 ||
+		out.Result.Items[0].Status != tools.ItemDone || out.Result.Items[1].Status != tools.ItemSkipped {
+		t.Fatalf("run = %+v %v", out, err)
+	}
+	if n := p.execs.Load(); n != 1 {
+		t.Fatalf("%d executes, want only the first", n)
+	}
+	if got := f.approvalOf(a.ID); got.State != store.ApprovalExecuted {
+		t.Fatalf("approval = %s", got.State)
+	}
+}
+
+// failSkillStore fails every GetJobSkill, like a database read error.
+type failSkillStore struct{ store.Store }
+
+var errSkillRead = errors.New("skill read failed")
+
+func (s failSkillStore) InTx(ctx context.Context, fn func(tx store.Tx) error) error {
+	return s.Store.InTx(ctx, func(tx store.Tx) error { return fn(failSkillTx{tx}) })
+}
+
+func (s failSkillStore) View(ctx context.Context, fn func(tx store.Tx) error) error {
+	return s.Store.View(ctx, func(tx store.Tx) error { return fn(failSkillTx{tx}) })
+}
+
+type failSkillTx struct{ store.Tx }
+
+func (failSkillTx) GetJobSkill(string, string) (store.JobSkill, error) {
+	return store.JobSkill{}, errSkillRead
+}
+
+// A suspension is resumed only after the set check succeeded: a failing
+// read of the job's set is an error, and the call stays suspended.
+func TestASuspensionIsNotResumedWhenTheSetCannotBeRead(t *testing.T) {
+	f := newFixture(t)
+	p := f.probes["probe.write"]
+	p.run = pausing
+	c, a := approvedWrite(t, f, p)
+	if _, err := f.ex.Run(bg, c, f.env, a.ID); !errors.Is(err, ErrSuspended) {
+		t.Fatalf("run = %v", err)
+	}
+	ex, err := NewExecutor(failSkillStore{f.st}, f.reg, Config{Now: f.clk.Now, ReclaimSettle: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Run(bg, c, f.env, a.ID); !errors.Is(err, errSkillRead) {
+		t.Fatalf("run = %v, want the read error", err)
+	}
+	if n := p.execs.Load(); n != 1 {
+		t.Fatalf("%d executes: resumed without the set check", n)
+	}
+	rec, err := f.idem(f.approvalOf(a.ID).ExecIdemKey())
+	if err != nil || rec.State != store.IdemStarted || !rec.Suspended {
+		t.Fatalf("record = %+v %v", rec, err)
+	}
+}
+
+// A suspended RETRY (it ran under the resume rules) whose tool the set now
+// excludes settles as unknown: an earlier attempt may have done the items
+// it had not run.
+func TestASuspendedRetryWhoseToolIsExcludedIsUnknown(t *testing.T) {
+	f := newFixture(t)
+	p := f.probes["probe.write"]
+	runs := 0
+	p.run = func(info tools.ExecInfo) (tools.Result, error) {
+		if runs++; runs == 1 {
+			return tools.Result{Items: []tools.ItemRecord{{ID: "1", Status: tools.ItemUnknown}, {ID: "2", Status: tools.ItemUnknown}}}, errors.New("timeout")
+		}
+		return pausing(info) // the retry is paused
+	}
+	p.recon = func(tools.ExecInfo) (tools.Reconciled, error) {
+		return tools.Reconciled{State: tools.ReconRetry}, nil
+	}
+	c, a := approvedWrite(t, f, p)
+	if _, err := f.ex.Run(bg, c, f.env, a.ID); !errors.Is(err, ErrSuspended) {
+		t.Fatalf("run = %v", err)
+	}
+	f.narrow(c, "files.list")
+	out, err := f.ex.Run(bg, c, f.env, a.ID)
+	if err != nil || out.State != OutcomeUnknown || len(out.Result.Items) != 2 ||
+		out.Result.Items[1].Reason != tools.ReasonItemRetryStopped {
+		t.Fatalf("run = %+v %v", out, err)
+	}
+	if n := p.execs.Load(); n != 2 {
+		t.Fatalf("%d executes", n)
+	}
+}
+
+// A Retry verdict on a call some of whose items ran, when the set no
+// longer allows the tool, is unknown with the records, not "not run".
+func TestARetryOfAPartlyRunCallThatIsNoLongerAllowedIsUnknown(t *testing.T) {
+	f := newFixture(t)
+	p := f.probes["probe.write"]
+	p.run = func(tools.ExecInfo) (tools.Result, error) {
+		return tools.Result{Items: []tools.ItemRecord{{ID: "1", Status: tools.ItemDone}, {ID: "2", Status: tools.ItemUnknown}}}, errors.New("timeout")
+	}
+	c, a := approvedWrite(t, f, p)
+	p.recon = func(tools.ExecInfo) (tools.Reconciled, error) {
+		f.narrow(c, "files.list") // a skill narrowed the job meanwhile
+		return tools.Reconciled{State: tools.ReconRetry, Result: tools.Result{Items: []tools.ItemRecord{
+			{ID: "1", Status: tools.ItemDone, Observed: true}, {ID: "2", Status: tools.ItemUnknown, Reason: "it had not run when this was checked"}}}}, nil
+	}
+	out, err := f.ex.Run(bg, c, f.env, a.ID)
+	if err != nil || out.State != OutcomeUnknown || len(out.Result.Items) != 2 || out.Result.Items[0].Status != tools.ItemDone {
+		t.Fatalf("run = %+v %v", out, err)
+	}
+	if n := p.execs.Load(); n != 1 {
+		t.Fatalf("%d executes: retried although the tool is excluded", n)
+	}
+	if got := f.approvalOf(a.ID); got.State != store.ApprovalUnknown {
+		t.Fatalf("approval = %s", got.State)
+	}
 }

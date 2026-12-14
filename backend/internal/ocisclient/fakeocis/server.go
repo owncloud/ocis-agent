@@ -73,6 +73,8 @@ type fault struct {
 	skip           int // matches to let through before the fault applies
 	hang           bool
 	lose           bool          // handle the request, then withhold the response
+	apply          bool          // handle the request, then answer status instead
+	after          func()        // handle the request, then run this before answering
 	lost           chan struct{} // signalled when a lost response's request took effect
 }
 
@@ -159,6 +161,13 @@ func (s *Server) Now() time.Time {
 	return s.clock
 }
 
+// ClearFaults drops every fault and hook (Fail, Hang, After, ...) still armed.
+func (s *Server) ClearFaults() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults = nil
+}
+
 // Fail answers matching requests with status instead of handling them, times
 // times (a negative number means forever). An empty method matches any.
 func (s *Server) Fail(method, pathPrefix string, status, times int) {
@@ -196,6 +205,25 @@ func (s *Server) LoseResponse(method, pathPrefix string, times int) <-chan struc
 	return lost
 }
 
+// ApplyThenFail makes matching requests take effect as usual but answers
+// them with status, times times (a negative number means forever): like an
+// earlier copy of the request that landed late, so this one is refused (a
+// MOVE answered 412 although the item is now at the destination).
+func (s *Server) ApplyThenFail(method, pathPrefix string, status, times int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults = append(s.faults, &fault{method: method, prefix: pathPrefix, status: status, times: times, apply: true})
+}
+
+// After makes matching requests take effect as usual and runs fn before
+// the response goes out, times times (a negative number means forever): a
+// test can change the world while a call is under way.
+func (s *Server) After(method, pathPrefix string, times int, fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults = append(s.faults, &fault{method: method, prefix: pathPrefix, times: times, after: fn})
+}
+
 // Requests returns a copy of the recorded requests.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -219,6 +247,27 @@ func (s *Server) File(driveID, p string) ([]byte, string, bool) {
 		return nil, "", false
 	}
 	return append([]byte(nil), n.data...), n.etag, true
+}
+
+// ClearETag makes p report no ETag (an entry oCIS lists without one) until
+// it changes again.
+func (s *Server) ClearETag(driveID, p string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.drives[driveID][p]; n != nil {
+		n.etag = ""
+	}
+}
+
+// ETag returns the etag of a file or folder.
+func (s *Server) ETag(driveID, p string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.drives[driveID][path.Clean("/"+p)]
+	if !ok {
+		return "", false
+	}
+	return n.etag, true
 }
 
 // PutFile writes a file out of band (like a user editing it in the web UI),
@@ -404,6 +453,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 		case <-s.closing:
 		}
+		return
+	}
+	if f != nil && f.after != nil {
+		s.handle(w, r)
+		f.after()
+		return
+	}
+	if f != nil && f.apply {
+		s.handle(httptest.NewRecorder(), r)
+		w.WriteHeader(f.status)
 		return
 	}
 	if f != nil {
@@ -747,19 +806,33 @@ func (s *Server) moveCopy(w http.ResponseWriter, r *http.Request, drive string, 
 		}
 	}
 	sort.Strings(keys)
+	// A MOVE keeps the ETags (and times) of the moved items, as oCIS does
+	// (measured on 9.0.0-rc.1, file and folder); only the old and the new
+	// parent move. A COPY gets new ETags.
+	moved := make(map[string]*node, len(keys))
 	for _, k := range keys {
 		src := nodes[k]
 		n := &node{id: src.id, versions: src.versions, dir: src.dir, data: append([]byte(nil), src.data...), etag: s.nextETag(), mod: s.clock}
 		if r.Method == "COPY" { // a copy is a new node without versions
 			n.id, n.versions = s.nextID(), nil
 		}
-		nodes[dst+strings.TrimPrefix(k, p)] = n
+		if r.Method == "MOVE" {
+			n.etag, n.mod = src.etag, src.mod
+		}
+		moved[dst+strings.TrimPrefix(k, p)] = n
 	}
 	if r.Method == "MOVE" {
 		remove(nodes, p)
 		s.bump(nodes, path.Dir(p))
 	}
-	s.bump(nodes, dst)
+	for k, n := range moved {
+		nodes[k] = n
+	}
+	if r.Method == "MOVE" {
+		s.bump(nodes, path.Dir(dst))
+	} else {
+		s.bump(nodes, dst)
+	}
 	if exists {
 		w.WriteHeader(http.StatusNoContent)
 	} else {

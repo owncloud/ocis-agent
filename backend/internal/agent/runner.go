@@ -26,7 +26,7 @@ import (
 // call was done (it also ends the marks of the folders being written). Both
 // are best effort and run outside the executor's transactions.
 type OwnWrites interface {
-	BeforeWrite(ctx context.Context, env tools.Env, paths []string) func(ctx context.Context, done bool)
+	BeforeWrite(ctx context.Context, env tools.Env, paths, waits []string, multi bool) func(ctx context.Context, done bool)
 }
 
 // Deps are the runner's collaborators; every one is required except

@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/owncloud/ocis-agent/backend/internal/store"
 )
 
 // Response shapes. Times are RFC 3339 in UTC; a time that does not apply is
@@ -249,6 +251,10 @@ type approvalView struct {
 	NeedsVerification bool            `json:"needs_verification"` // uncertain outcome, not acknowledged
 	AcknowledgedAt    *string         `json:"acknowledged_at"`
 	AcknowledgedBy    string          `json:"acknowledged_by"`
+	// ApprovedArgs and ApprovedArgsHash are the subset of Args a partial
+	// approval approved (what executes); null and "" otherwise. Untrusted.
+	ApprovedArgs     json.RawMessage `json:"approved_args"`
+	ApprovedArgsHash string          `json:"approved_args_hash"`
 }
 
 // outcomeView is how a decided approval ended. State is done, failed,
@@ -261,6 +267,13 @@ type outcomeView struct {
 	Summary string `json:"summary"` // untrusted, capped
 	Reason  string `json:"reason"`
 	Diff    string `json:"diff"` // untrusted, capped
+	// Items are the per-item records of a call with items
+	// (files.reorganize), absent otherwise: paths from the approved
+	// arguments, ETags from oCIS, fixed reasons. Untrusted, not capped (the
+	// arguments bound them).
+	Items []store.OutcomeItem `json:"items,omitempty"`
+	// Stopped: done, but stopped between its items (see docs/api.md).
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // approvalPageView is a page of approvalView entries.

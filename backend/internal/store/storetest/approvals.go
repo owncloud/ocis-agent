@@ -74,6 +74,20 @@ func decideApproval(st store.Store, user, id string, d store.ApprovalState, hash
 	return a, err
 }
 
+func decideSubset(st store.Store, user, id, hash string, sub store.ApprovedSubset) (store.Approval, error) {
+	var a store.Approval
+	err := st.InTx(bg(), func(tx store.Tx) error {
+		var err error
+		a, err = tx.DecideApprovalSubset(user, id, "alice", hash, sub)
+		return err
+	})
+	return a, err
+}
+
+func subsetFor(key string) store.ApprovedSubset {
+	return store.ApprovedSubset{Args: json.RawMessage(`{"path":"/part.txt"}`), ArgsHash: "sha256:part", IdemKey: "idem-part-" + key}
+}
+
 func transition(st store.Store, user, id string, from, to store.ApprovalState, result string) (store.Approval, error) {
 	var a store.Approval
 	err := st.InTx(bg(), func(tx store.Tx) error {
@@ -329,6 +343,121 @@ func runApprovals(t *testing.T, f Factory) {
 		}
 		if _, err := decideApproval(st, "u1", a.ID, store.ApprovalRejected, "sha256:abc"); !errors.Is(err, store.ErrConflict) {
 			t.Errorf("deciding twice: err = %v, want ErrConflict", err)
+		}
+	})
+
+	t.Run("decidable reports state and expiry without changing anything", func(t *testing.T) {
+		st, clk := open(t, f)
+		c := runningFor(t, st, "u1")
+		a := putApproval(t, st, c, approvalFor(c, clk, "1"))
+		check := func(user, id string) error {
+			return st.View(bg(), func(tx store.Tx) error { return tx.ApprovalDecidable(user, id) })
+		}
+		if err := check("u1", a.ID); err != nil {
+			t.Fatalf("pending: %v", err)
+		}
+		if err := check("u2", a.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("another user's: %v", err)
+		}
+		clk.Advance(a.ExpiresAt.Sub(clk.Now()))
+		if err := check("u1", a.ID); !errors.Is(err, store.ErrExpired) {
+			t.Fatalf("expired: %v", err)
+		}
+		if got := getApproval(t, st, "u1", a.ID); got.State != store.ApprovalPending {
+			t.Fatalf("a check changed the approval: %s", got.State)
+		}
+		b := putApproval(t, st, c, approvalFor(c, clk, "2"))
+		if _, err := decideApproval(st, "u1", b.ID, store.ApprovalRejected, b.ArgsHash); err != nil {
+			t.Fatal(err)
+		}
+		if err := check("u1", b.ID); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("decided: %v", err)
+		}
+	})
+
+	t.Run("a partial approval stores the approved subset beside the original", func(t *testing.T) {
+		st, clk := open(t, f)
+		c := runningFor(t, st, "u1")
+		a := putApproval(t, st, c, approvalFor(c, clk, "1"))
+		b := putApproval(t, st, c, approvalFor(c, clk, "2"))
+		if a.Partial() || a.ExecIdemKey() != a.IdemKey || string(a.ExecArgs()) != string(a.Args) || a.ExecArgsHash() != a.ArgsHash {
+			t.Fatalf("an undecided approval executes its own arguments: %+v", a)
+		}
+		clk.Advance(time.Minute)
+		got, err := decideSubset(st, "u1", a.ID, "sha256:abc", subsetFor("1"))
+		if err != nil || got.State != store.ApprovalApproved || got.DecidedBy != "alice" || got.DecidedAt == nil {
+			t.Fatalf("partial approve = %+v, %v", got, err)
+		}
+		for _, x := range []store.Approval{got, getApproval(t, st, "u1", a.ID)} {
+			if !x.Partial() || string(x.ApprovedArgs) != `{"path":"/part.txt"}` || x.ApprovedArgsHash != "sha256:part" ||
+				x.ApprovedIdemKey != "idem-part-1" || string(x.Args) != `{"path":"/old.txt"}` || x.ArgsHash != "sha256:abc" || x.IdemKey != "idem-1" {
+				t.Fatalf("stored = %+v", x)
+			}
+			if string(x.ExecArgs()) != `{"path":"/part.txt"}` || x.ExecArgsHash() != "sha256:part" || x.ExecIdemKey() != "idem-part-1" {
+				t.Fatalf("exec fields = %s %s %s", x.ExecArgs(), x.ExecArgsHash(), x.ExecIdemKey())
+			}
+		}
+		var listed []store.Approval
+		if err := st.View(bg(), func(tx store.Tx) error {
+			var err error
+			listed, err = tx.ListApprovals("u1", store.ApprovalFilter{States: []store.ApprovalState{store.ApprovalApproved}})
+			return err
+		}); err != nil || len(listed) != 1 || listed[0].ApprovedIdemKey != "idem-part-1" {
+			t.Fatalf("listed = %+v, %v", listed, err)
+		}
+		// a plain approval stores no subset
+		if got, err := decideApproval(st, "u1", b.ID, store.ApprovalApproved, "sha256:abc"); err != nil || got.Partial() || len(getApproval(t, st, "u1", b.ID).ApprovedArgs) != 0 {
+			t.Fatalf("plain approve = %+v, %v", got, err)
+		}
+	})
+
+	t.Run("a partial approval refuses what it must refuse", func(t *testing.T) {
+		st, clk := open(t, f)
+		c := runningFor(t, st, "u1")
+		mustUser(t, st, "u2")
+		a := putApproval(t, st, c, approvalFor(c, clk, "1"))
+		invalid := map[string]store.ApprovedSubset{
+			"no args":           {ArgsHash: "sha256:part", IdemKey: "k"},
+			"broken args":       {Args: json.RawMessage(`{nope`), ArgsHash: "sha256:part", IdemKey: "k"},
+			"no hash":           {Args: json.RawMessage(`{}`), IdemKey: "k"},
+			"no key":            {Args: json.RawMessage(`{}`), ArgsHash: "sha256:part"},
+			"the original hash": {Args: json.RawMessage(`{}`), ArgsHash: "sha256:abc", IdemKey: "k"},
+			"the original key":  {Args: json.RawMessage(`{}`), ArgsHash: "sha256:part", IdemKey: "idem-1"},
+		}
+		for name, sub := range invalid {
+			if _, err := decideSubset(st, "u1", a.ID, "sha256:abc", sub); !errors.Is(err, store.ErrInvalid) {
+				t.Errorf("%s: err = %v, want ErrInvalid", name, err)
+			}
+		}
+		if _, err := decideSubset(st, "u1", a.ID, "sha256:other", subsetFor("1")); !errors.Is(err, store.ErrInvalid) {
+			t.Errorf("wrong args hash: err = %v, want ErrInvalid", err)
+		}
+		err := st.InTx(bg(), func(tx store.Tx) error {
+			_, err := tx.DecideApprovalSubset("u1", a.ID, "", "sha256:abc", subsetFor("1"))
+			return err
+		})
+		if !errors.Is(err, store.ErrInvalid) {
+			t.Errorf("empty decidedBy: err = %v, want ErrInvalid", err)
+		}
+		if _, err := decideSubset(st, "u2", a.ID, "sha256:abc", subsetFor("1")); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("another user: err = %v, want ErrNotFound", err)
+		}
+		if got := getApproval(t, st, "u1", a.ID); got.State != store.ApprovalPending || got.Partial() {
+			t.Fatalf("a refused decision changed the approval: %+v", got)
+		}
+		if _, err := decideApproval(st, "u1", a.ID, store.ApprovalRejected, "sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decideSubset(st, "u1", a.ID, "sha256:abc", subsetFor("1")); !errors.Is(err, store.ErrConflict) {
+			t.Errorf("after a decision: err = %v, want ErrConflict", err)
+		}
+		b := putApproval(t, st, c, approvalFor(c, clk, "2"))
+		clk.Advance(approvalTTL)
+		if _, err := decideSubset(st, "u1", b.ID, "sha256:abc", subsetFor("2")); !errors.Is(err, store.ErrExpired) {
+			t.Errorf("expired: err = %v, want ErrExpired", err)
+		}
+		if got := getApproval(t, st, "u1", b.ID); got.State != store.ApprovalPending || got.Partial() {
+			t.Fatalf("an expired decision changed the approval: %+v", got)
 		}
 	})
 

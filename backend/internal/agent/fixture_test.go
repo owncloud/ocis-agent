@@ -120,6 +120,7 @@ type faultStore struct {
 	fails map[string]int
 	errs  map[string]error // the error of a failing method (errInjected if unset)
 	after map[string]func()
+	next  map[string]int // failNext: how many of the next calls fail
 	// partials records every SetJobPartial call (partial_test.go) at the
 	// time of now
 	partials []partialWrite
@@ -144,9 +145,23 @@ func (s *faultStore) failAt(method string, n int) {
 	s.calls[method], s.fails[method] = 0, n
 }
 
+// failNext makes the next k calls of method fail with errInjected.
+func (s *faultStore) failNext(method string, k int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.next == nil {
+		s.next = map[string]int{}
+	}
+	s.next[method] = k
+}
+
 func (s *faultStore) hit(method string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.next[method] > 0 {
+		s.next[method]--
+		return errInjected
+	}
 	s.calls[method]++
 	if n := s.fails[method]; n > 0 && s.calls[method] == n {
 		if err := s.errs[method]; err != nil {
@@ -168,7 +183,7 @@ func (s *faultStore) failWith(method string, n int, err error) {
 // View wraps the read-only transaction like InTx (no commit hooks).
 func (s *faultStore) View(ctx context.Context, fn func(store.Tx) error) error {
 	return s.Store.View(ctx, func(tx store.Tx) error {
-		return fn(faultTx{Tx: tx, s: s, called: map[string]bool{}})
+		return fn(faultTx{Tx: tx, s: s, called: map[string]bool{}, view: true})
 	})
 }
 
@@ -197,6 +212,18 @@ type faultTx struct {
 	store.Tx
 	s      *faultStore
 	called map[string]bool
+	view   bool
+}
+
+// AssertLease in a read-only transaction (the runner's lease checks) can
+// be made to fail as "ViewAssertLease".
+func (t faultTx) AssertLease(userID, jobID string, fence int64) error {
+	if t.view {
+		if err := t.s.hit("ViewAssertLease"); err != nil {
+			return err
+		}
+	}
+	return t.Tx.AssertLease(userID, jobID, fence)
 }
 
 func (t faultTx) BeginIdempotent(rec store.IdemRecord) (*store.IdemRecord, error) {
@@ -538,7 +565,14 @@ func (f *fixture) rawSQL(query string, a ...any) {
 // worker, like a second sidecar after the first one stalled.
 func (f *fixture) takeover() store.Claim {
 	f.t.Helper()
-	f.clk.Advance(3 * time.Minute)
+	return f.takeoverIn(3 * time.Minute)
+}
+
+// takeoverIn is takeover after the clock moved d (enough for the lease to
+// run out).
+func (f *fixture) takeoverIn(d time.Duration) store.Claim {
+	f.t.Helper()
+	f.clk.Advance(d)
 	var c store.Claim
 	var ok bool
 	if err := f.st.InTx(bg, func(tx store.Tx) error {
@@ -639,6 +673,9 @@ func (t *countingTool) Execute(ctx context.Context, env tools.Env, args json.Raw
 	return t.Tool.Execute(ctx, env, args, info)
 }
 
+// MultiRequest keeps what the wrapped tool reports (the reclaim hold).
+func (t *countingTool) MultiRequest() bool { return tools.IsMultiRequest(t.Tool) }
+
 type countingReconciler struct {
 	*countingTool
 	rc tools.Reconciler
@@ -647,6 +684,12 @@ type countingReconciler struct {
 func (t *countingReconciler) Reconcile(ctx context.Context, env tools.Env, args json.RawMessage, info tools.ExecInfo) (tools.Reconciled, error) {
 	t.c.add("reconcile", t.Name(), args)
 	return t.rc.Reconcile(ctx, env, args, info)
+}
+
+// countingSubsetter keeps the partial approval of a tool that offers it.
+type countingSubsetter struct {
+	*countingReconciler
+	tools.Subsetter
 }
 
 // countingRegistry is the default registry with every tool wrapped.
@@ -659,9 +702,14 @@ func countingRegistry(c *toolCounter) (*tools.Registry, error) {
 	for _, name := range def.Names() {
 		inner, _ := def.Get(name)
 		ct := &countingTool{Tool: inner, c: c}
-		if rc, ok := inner.(tools.Reconciler); ok {
+		rc, isRec := inner.(tools.Reconciler)
+		sub, isSub := inner.(tools.Subsetter)
+		switch {
+		case isRec && isSub:
+			ts = append(ts, &countingSubsetter{countingReconciler: &countingReconciler{countingTool: ct, rc: rc}, Subsetter: sub})
+		case isRec:
 			ts = append(ts, &countingReconciler{countingTool: ct, rc: rc})
-		} else {
+		default:
 			ts = append(ts, ct)
 		}
 	}

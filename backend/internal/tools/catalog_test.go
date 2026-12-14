@@ -21,7 +21,7 @@ func defaultRegistry(t *testing.T) *Registry {
 
 func TestCatalogHasExactlyTheV1Tools(t *testing.T) {
 	got := strings.Join(defaultRegistry(t).Names(), ",")
-	want := "files.copy,files.create_folder,files.delete,files.list,files.list_spaces,files.move,files.overwrite,files.read_text,files.recent_changes,files.stat,files.write_new,memory.list,memory.read,memory.write"
+	want := "files.copy,files.create_folder,files.delete,files.list,files.list_spaces,files.move,files.overwrite,files.read_text,files.recent_changes,files.reorganize,files.stat,files.write_new,memory.list,memory.read,memory.write"
 	if got != want {
 		t.Fatalf("tools = %s\nwant    %s", got, want)
 	}
@@ -36,6 +36,7 @@ func TestClassificationTable(t *testing.T) {
 		"files.create_folder": RiskWrite, "files.write_new": RiskWrite, "files.move": RiskWrite, "files.copy": RiskWrite,
 		"memory.write":    RiskWrite,
 		"files.overwrite": RiskDestructive, "files.delete": RiskDestructive,
+		"files.reorganize": RiskDestructive, // the highest risk an item can have
 	}
 	r := defaultRegistry(t)
 	for _, name := range r.Names() {
@@ -139,6 +140,7 @@ func TestEveryToolSurfacesAnUnauthorizedAnswer(t *testing.T) {
 		prepare, exec, rec string // arguments; rec empty: the tool does not reconcile
 		prepareCalls       bool   // Prepare talks to oCIS
 		execCalls          bool
+		target             string // the approved target ETag, if not the default
 	}
 	table := map[string]row{
 		"files.list_spaces":    {prepare: `{}`, exec: `{}`},
@@ -152,9 +154,15 @@ func TestEveryToolSurfacesAnUnauthorizedAnswer(t *testing.T) {
 		"files.move":           {prepare: `{"from":"/docs/a.md","to":"/docs/b.md"}`, exec: `{"from":"/docs/a.md","to":"/docs/b.md"}`, rec: `{"from":"/docs/a.md","to":"/docs/b.md"}`, prepareCalls: true, execCalls: true},
 		"files.copy":           {prepare: `{"from":"/docs/a.md","to":"/docs/b.md"}`, exec: `{"from":"/docs/a.md","to":"/docs/b.md"}`, rec: `{"from":"/docs/a.md","to":"/docs/b.md"}`, prepareCalls: true, execCalls: true},
 		"files.delete":         {prepare: `{"path":"/docs/a.md"}`, exec: `{"path":"/docs/a.md"}`, rec: `{"path":"/docs/a.md"}`, prepareCalls: true, execCalls: true},
-		"memory.list":          {prepare: `{}`, exec: `{}`, execCalls: true},
-		"memory.read":          {prepare: `{"name":"profile.md"}`, exec: `{"name":"profile.md"}`, execCalls: true},
-		"memory.write":         {prepare: `{"name":"profile.md","content":"c","mode":"append"}`, exec: `{"name":"profile.md","content":"c","mode":"append"}`, rec: `{"name":"profile.md","content":"c","mode":"replace"}`, execCalls: true},
+		"files.reorganize": {
+			prepare: `{"base":"/docs","items":[{"id":"1","op":"trash","path":"/docs/a.md"}]}`,
+			exec:    `{"base":"/docs","items":[{"id":"1","op":"trash","path":"/docs/a.md"}]}`,
+			rec:     `{"base":"/docs","items":[{"id":"1","op":"trash","path":"/docs/a.md"}]}`, prepareCalls: true, execCalls: true,
+			target: `{"1":"\"etag\""}`,
+		},
+		"memory.list":  {prepare: `{}`, exec: `{}`, execCalls: true},
+		"memory.read":  {prepare: `{"name":"profile.md"}`, exec: `{"name":"profile.md"}`, execCalls: true},
+		"memory.write": {prepare: `{"name":"profile.md","content":"c","mode":"append"}`, exec: `{"name":"profile.md","content":"c","mode":"append"}`, rec: `{"name":"profile.md","content":"c","mode":"replace"}`, execCalls: true},
 	}
 	r := defaultRegistry(t)
 	if len(table) != len(r.Names()) {
@@ -178,6 +186,10 @@ func TestEveryToolSurfacesAnUnauthorizedAnswer(t *testing.T) {
 			check(name+" Prepare", perr)
 		} else if perr != nil {
 			t.Errorf("%s Prepare needs no oCIS call but failed: %v", name, perr)
+		}
+		info := info
+		if row.target != "" {
+			info.TargetETag = row.target
 		}
 		_, eerr := tool.Execute(bg, f.env, json.RawMessage(row.exec), info)
 		if row.execCalls {
