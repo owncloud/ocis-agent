@@ -15,6 +15,8 @@ import (
 type fakeOwnWrites struct {
 	mu      sync.Mutex
 	before  [][]string
+	waits   [][]string
+	multis  []bool
 	users   []string
 	after   int         // hook calls for a done write
 	ended   int         // every hook call
@@ -23,10 +25,12 @@ type fakeOwnWrites struct {
 	during  func() // runs inside BeforeWrite
 }
 
-func (o *fakeOwnWrites) BeforeWrite(_ context.Context, env tools.Env, paths []string) func(context.Context, bool) {
+func (o *fakeOwnWrites) BeforeWrite(_ context.Context, env tools.Env, paths, waits []string, multi bool) func(context.Context, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.before = append(o.before, paths)
+	o.waits = append(o.waits, waits)
+	o.multis = append(o.multis, multi)
 	o.users = append(o.users, env.UserID)
 	if o.exists != nil {
 		o.existed = append(o.existed, o.exists())
@@ -79,6 +83,12 @@ func TestAnApprovedWriteIsReportedAroundTheCall(t *testing.T) {
 	}
 	if !slices.Equal(o.before[0], []string{"/a.txt"}) || len(o.before) != 1 || o.users[0] != userID {
 		t.Fatalf("BeforeWrite calls = %q for %q", o.before, o.users)
+	}
+	if !slices.Equal(o.waits[0], []string{"/a.txt"}) {
+		t.Fatalf("waited paths = %q, want the upload (tools.WaitPaths)", o.waits)
+	}
+	if o.multis[0] {
+		t.Fatal("a single write reported as a call of several requests")
 	}
 	if o.existed[0] {
 		t.Error("BeforeWrite ran after the write")
@@ -204,6 +214,7 @@ func TestOnlyFreshApprovedWritesAreReported(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// a single-request call older than the reclaim window: reconciled at once
 		if err := r.Run(bg, f.takeover()); err != nil {
 			t.Fatal(err)
 		}

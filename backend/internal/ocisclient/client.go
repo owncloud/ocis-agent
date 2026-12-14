@@ -129,6 +129,10 @@ func (c *Client) newRequest(ctx context.Context, cr Creds, method, escPath strin
 	return req, nil
 }
 
+// RequestTimeout is the longest one request may take (headers and body):
+// after it a request this client sent has returned or failed.
+func (c *Client) RequestTimeout() time.Duration { return requestTimeout }
+
 // do sends one request and buffers at most limit bytes of a 2xx body. Bodies
 // of non-2xx responses are dropped: they are never used and may hold details
 // that must not travel into errors or logs. The caller interprets the status.

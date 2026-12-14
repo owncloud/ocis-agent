@@ -626,3 +626,63 @@ func TestPostprocessingMovesTheParentETagAgain(t *testing.T) {
 		}
 	})
 }
+
+// Measured on 9.0.0-rc.1: a MOVE keeps the ETag of the moved file and of a
+// moved folder (and its children); the old and new parents move. A COPY gets
+// new ETags.
+func TestMoveKeepsTheETagsOfTheMovedItems(t *testing.T) {
+	s := newFake(t)
+	fileETag := s.PutFile(drv, "/d/sub/a.md", []byte("a"))
+	s.PutFile(drv, "/e/keep.md", []byte("k"))
+	subETag, _ := s.ETag(drv, "/d/sub")
+	dETag, _ := s.ETag(drv, "/d")
+	eETag, _ := s.ETag(drv, "/e")
+	if st := status(t, s, "MOVE", dav+"/d/sub", einstein, map[string]string{"Destination": s.URL + dav + "/e/sub", "Overwrite": "F"}, ""); st != 201 {
+		t.Fatalf("move = %d", st)
+	}
+	if got, _ := s.ETag(drv, "/e/sub"); got != subETag {
+		t.Errorf("moved folder ETag %s, want %s (kept)", got, subETag)
+	}
+	if _, got, _ := s.File(drv, "/e/sub/a.md"); got != fileETag {
+		t.Errorf("moved child ETag %s, want %s (kept)", got, fileETag)
+	}
+	if got, _ := s.ETag(drv, "/d"); got == dETag {
+		t.Error("the old parent's ETag must move")
+	}
+	if got, _ := s.ETag(drv, "/e"); got == eETag {
+		t.Error("the new parent's ETag must move")
+	}
+	if st := status(t, s, "COPY", dav+"/e/sub/a.md", einstein, map[string]string{"Destination": s.URL + dav + "/e/b.md", "Overwrite": "F"}, ""); st != 201 {
+		t.Fatalf("copy = %d", st)
+	}
+	if _, got, _ := s.File(drv, "/e/b.md"); got == fileETag {
+		t.Error("a copy must get a new ETag")
+	}
+}
+
+func TestApplyThenFailTakesEffectAndAnswersTheStatus(t *testing.T) {
+	s := newFake(t)
+	s.PutFile(drv, "/a.md", []byte("a"))
+	s.ApplyThenFail("MOVE", dav+"/a.md", http.StatusPreconditionFailed, 1)
+	if st := status(t, s, "MOVE", dav+"/a.md", einstein, map[string]string{"Destination": s.URL + dav + "/b.md", "Overwrite": "F"}, ""); st != 412 {
+		t.Fatalf("move = %d, want 412", st)
+	}
+	if _, _, ok := s.File(drv, "/b.md"); !ok {
+		t.Fatal("the move did not take effect")
+	}
+}
+
+func TestAfterRunsOnceTheRequestTookEffect(t *testing.T) {
+	s := newFake(t)
+	s.PutFile(drv, "/a.md", []byte("a"))
+	ran := 0
+	s.After("DELETE", dav+"/a.md", 1, func() {
+		ran++
+		if _, _, ok := s.File(drv, "/a.md"); ok {
+			t.Error("the hook ran before the request took effect")
+		}
+	})
+	if st := status(t, s, "DELETE", dav+"/a.md", einstein, nil, ""); st != 204 || ran != 1 {
+		t.Fatalf("delete = %d, hook ran %d times", st, ran)
+	}
+}

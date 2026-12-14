@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/owncloud/ocis-agent/backend/internal/approvals"
@@ -179,24 +180,32 @@ func (r *Runner) resolveApproval(ctx context.Context, claim store.Claim, env too
 			return true, r.backoff(ctx, claim)
 		}
 		var afterWrite func(context.Context, bool)
-		refused := false
-		if a.State == store.ApprovalApproved {
-			// a tool the job no longer allows is not run (Run settles it
-			// failed): no checks or own-write marks for it
+		refused, resumable := false, true
+		if a.State == store.ApprovalApproved || a.State == store.ApprovalExecuting {
+			// a tool the job no longer allows is not run (Run settles an
+			// approved one failed, and a suspended one as stopped without
+			// resuming it): no checks or own-write marks for a new run
 			jc, err := r.jobContext(ctx, claim.Job)
 			if err != nil {
 				return true, err
 			}
-			refused = !jc.skill.Allows(a.Tool)
+			refused = a.State == store.ApprovalApproved && !jc.skill.Allows(a.Tool)
+			resumable = jc.skill.Allows(a.Tool)
 		}
 		if !refused && (a.State == store.ApprovalApproved || a.State == store.ApprovalExecuting) {
 			// about to execute or reconcile
 			if stop, err := r.toolCheck(ctx, claim, &env); stop || err != nil {
 				return true, err
 			}
-			if a.State == store.ApprovalApproved && r.d.OwnWrites != nil {
-				// never executed before: a Done outcome is this run's write
-				afterWrite = r.d.OwnWrites.BeforeWrite(ctx, env, tools.TargetPaths(a.Args))
+			if r.d.OwnWrites != nil && (a.State == store.ApprovalApproved || (resumable && r.suspended(ctx, claim, a))) {
+				// never executed before, or a suspension this claim resumes:
+				// a Done outcome is this run's write
+				args := a.ExecArgs()
+				multi := false
+				if t, ok := r.d.Registry.Get(a.Tool); ok {
+					multi = tools.IsMultiRequest(t)
+				}
+				afterWrite = r.d.OwnWrites.BeforeWrite(ctx, env, tools.TargetPaths(args), tools.WaitPaths(a.Tool, args), multi)
 				// its checks take a while: look at the kill switch, the
 				// pause and the credentials again right before the write
 				if stop, err := r.toolCheck(ctx, claim, &env); stop || err != nil {
@@ -207,10 +216,11 @@ func (r *Runner) resolveApproval(ctx context.Context, claim store.Claim, env too
 				}
 			}
 		}
-		out, err := r.d.Executor.Run(ctx, claim, env, a.ID)
-		if afterWrite != nil {
-			afterWrite(ctx, err == nil && out.State == approvals.OutcomeDone)
-		}
+		env.Stopped = r.stopCheck(claim)
+		env.Guard = func(ctx context.Context) error { return r.leaseHeld(ctx, claim) }
+		out, err := withWriteHook(ctx, afterWrite, func() (approvals.Outcome, error) {
+			return r.d.Executor.Run(ctx, claim, env, a.ID)
+		})
 		if err == nil && a.State == store.ApprovalExpired && a.DecidedBy == "" {
 			// expired while pending (ExpireAndResume writes no step); an
 			// approval that expired after the decision got its step from
@@ -236,8 +246,147 @@ func (r *Runner) resolveApproval(ctx context.Context, claim store.Claim, env too
 	return true, errors.New("agent: the approval did not settle")
 }
 
+// suspended reports whether an executing approval's call was suspended by a
+// pause (its record is marked): the executor resumes it now. A read error
+// counts as not suspended (no own-writes hook: one follow-up review at most).
+func (r *Runner) suspended(ctx context.Context, claim store.Claim, a store.Approval) bool {
+	if a.State != store.ApprovalExecuting {
+		return false
+	}
+	var rec store.IdemRecord
+	err := r.d.Store.View(ctx, func(tx store.Tx) error {
+		var err error
+		rec, err = tx.GetIdempotent(claim.Job.UserID, a.ExecIdemKey())
+		return err
+	})
+	return err == nil && rec.State == store.IdemStarted && rec.Suspended
+}
+
+// withWriteHook runs run and then the own-writes hook (if any), from a
+// defer: a panic in run still ends the hook's marks (done false).
+func withWriteHook(ctx context.Context, after func(context.Context, bool), run func() (approvals.Outcome, error)) (out approvals.Outcome, err error) {
+	if after != nil {
+		done := false
+		defer func() { after(ctx, done) }()
+		out, err = run()
+		done = err == nil && out.State == approvals.OutcomeDone
+		return out, err
+	}
+	return run()
+}
+
+// stopCheck returns the tools.Env.Stopped of one call: at most every
+// Config.StopCheckEvery it re-reads the kill switch, the pause, proactive
+// work for a proactive job (streamCheck) and whether the job still runs
+// under this claim's lease. A pause (the lease still held) returns
+// tools.ErrPause: the executor suspends the call and the runner requeues
+// the job, and the next claim resumes it. A lost lease is
+// tools.ErrLeaseLost (leaseHeld). Any other hit settles the call with what
+// ran; the job is then handled by the next gateCheck (or has ended
+// already). A read error of the kill switch or the pause is no
+// reason to stop; the lease check fails closed (leaseHeld).
+func (r *Runner) stopCheck(claim store.Claim) func(context.Context) error {
+	var mu sync.Mutex
+	var last time.Time // zero: the first item is checked too
+	return func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if now := r.cfg.Now(); r.cfg.StopCheckEvery >= 0 && now.Sub(last) < r.cfg.StopCheckEvery {
+			return nil
+		}
+		last = r.cfg.Now()
+		switch why := r.streamCheck(ctx, claim); why {
+		case stopNone:
+		case stopPaused:
+			// the lease is still ours (the pause leaves the job running):
+			// suspend, unless the job ended meanwhile
+			if err := r.leaseHeld(ctx, claim); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: the user's agent is paused", tools.ErrPause)
+		default:
+			return errStopRequested
+		}
+		return r.leaseHeld(ctx, claim)
+	}
+}
+
+// leaseHeld checks that the job still runs under the claim's lease (one
+// AssertLease view). It is the per-item check of stopCheck and, unthrottled,
+// tools.Env.Guard right before every changing request of a long call, so a
+// worker that lost the job sends nothing more after it noticed: a moved
+// fence (another claim) is tools.ErrLeaseLost (the executor tries to
+// suspend, which fails, leaving the record started for the new holder), an
+// ended job errStopRequested (settled with what ran), the end of ctx that
+// error (suspended), and any other read error fails CLOSED as a pause
+// (suspended under the lease, the job requeued like a pause).
+func (r *Runner) leaseHeld(ctx context.Context, claim store.Claim) error {
+	assert := func() error {
+		return r.d.Store.View(ctx, func(tx store.Tx) error {
+			return tx.AssertLease(claim.Job.UserID, claim.Job.ID, claim.Fence)
+		})
+	}
+	err := assert()
+	if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrFenceLost) && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotFound) {
+		err = assert() // a read error: once more before failing closed
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrFenceLost):
+		return fmt.Errorf("agent: %w", tools.ErrLeaseLost)
+	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrNotFound):
+		return errStopRequested
+	case ctx.Err() != nil:
+		return ctx.Err()
+	}
+	return fmt.Errorf("%w: %w", tools.ErrPause, errLeaseUnreadable)
+}
+
+// errLeaseUnreadable: the lease check failed to read twice; the call is
+// suspended and the job requeued after RequeueDelay (not a user's pause).
+var errLeaseUnreadable = errors.New("agent: the lease could not be checked")
+
+var errStopRequested = errors.New("agent: the job must stop")
+
+// suspendBackoff is the delay of a suspension that is retried soon (a 401,
+// a lease check or an oCIS check that failed): RequeueDelay doubled per run
+// of the job, capped at maxRequeueDelay, since every claim counts towards
+// MaxRuns and an outage must not use them up within minutes (with the
+// defaults, 20 runs span about 2.5 hours).
+func (r *Runner) suspendBackoff(claim store.Claim) time.Duration {
+	return requeueDelay(r.cfg.RequeueDelay, claim.Job.Runs)
+}
+
 // applyOutcome renders an executor outcome as the call's tool message.
 func (r *Runner) applyOutcome(ctx context.Context, claim store.Claim, env tools.Env, cp *Checkpoint, tool, callID string, out approvals.Outcome, err error, auditDiff bool) (bool, error) {
+	var deferred *approvals.DeferredError
+	switch {
+	case err != nil && ctx.Err() != nil && (errors.As(err, &deferred) || errors.Is(err, approvals.ErrSuspended)):
+		// stopped by the end of the run (a shutdown): the worker requeues
+		return true, ctx.Err()
+	case errors.As(err, &deferred):
+		// a record an earlier claim left (an approved call or an automatic
+		// write): wait until its worker has stopped (unless its process
+		// stalled between its lease check and sending), then the next
+		// claim reconciles it
+		return true, r.requeue(ctx, claim, deferred.Delay)
+	case errors.Is(err, approvals.ErrSuspended) && errors.Is(err, ocisclient.ErrUnauthorized):
+		// oCIS refused the credentials before the request did anything:
+		// suspended; report the 401 and try again soon. A token our own
+		// renewal just replaced is still fine, and credentials found invalid
+		// pause the user, so the job is not claimed before they work again
+		r.reportUnauthorized(ctx, claim)
+		return true, r.requeue(ctx, claim, r.suspendBackoff(claim))
+	case errors.Is(err, approvals.ErrSuspended) && (errors.Is(err, errLeaseUnreadable) || errors.Is(err, tools.ErrCheckFailed)):
+		// the database failed to answer the lease check, or oCIS a check
+		// before an item (nothing of it was sent): try again soon
+		return true, r.requeue(ctx, claim, r.suspendBackoff(claim))
+	case errors.Is(err, approvals.ErrSuspended):
+		// stopped cleanly between items: the approval stays executing and
+		// the next claim resumes the call; requeue like gateCheck's pause
+		return true, r.requeue(ctx, claim, r.cfg.PausedDelay)
+	}
 	if err != nil {
 		if errors.Is(out.Err, ocisclient.ErrUnauthorized) {
 			// the outcome was not recorded, but the 401 is still news

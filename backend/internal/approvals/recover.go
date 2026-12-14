@@ -33,7 +33,22 @@ const (
 	notRetried          = "the job ended before the action could be retried; it was not run"
 	reasonNoCredentials = "the job ended before the outcome was recorded, and it could not be verified because the user's credentials were unavailable; please verify the action"
 	reasonGaveUp        = "the job ended before the outcome was recorded, and it could not be verified in time; please verify the action"
+	reasonPartlyRun     = "the job ended before every item could run; please verify the items"
+	// reasonOrphanUnrecorded: the job ended before the outcome was recorded
+	// and the check could not tell what happened
+	reasonOrphanUnrecorded = "the job ended before the outcome was recorded; please verify the action"
+	// reasonOrphanUnknown: the check ran and found the outcome ambiguous
+	reasonOrphanUnknown = "the job ended before the outcome was recorded, and a check could not tell what happened; please verify the action"
 )
+
+// withItems is the result of an orphan's item records, with their summary
+// (empty without records).
+func withItems(items []tools.ItemRecord) tools.Result {
+	if len(items) == 0 {
+		return tools.Result{}
+	}
+	return tools.Result{Summary: tools.ItemsSummary(items), Items: items}
+}
 
 // noCredentials reports an environment error that will not heal by
 // retrying: the user has no usable app credential or no longer exists.
@@ -58,7 +73,11 @@ func (x *Executor) givenUp(rec store.IdemRecord) bool {
 //
 // olderThan is clamped to Now()-RetrySettle: a call that started within the
 // settle window may still be in flight (cancelling a job does not stop its
-// worker), so a sweep never touches it. Pass a cut-off of at least the longest
+// worker), so a sweep never touches it. A long call (a reorganization) may
+// run far longer than that, so a record is also left alone until its job
+// ended EndedSettle ago: the worker stops such a call within one lease
+// renewal of the job ending (a lost lease cancels it, its stop check sees
+// a cancelled job), so it never races a running batch. Pass a cut-off of at least the longest
 // call duration plus RetrySettle. Once ctx ends it stops (returning the
 // context error with what it did so far) and a check the context cut short
 // leaves its record open.
@@ -69,7 +88,8 @@ func (x *Executor) ReconcileOrphans(ctx context.Context, envFor EnvFunc, olderTh
 	var recs []store.IdemRecord
 	if err := x.st.View(ctx, func(tx store.Tx) error {
 		var err error
-		recs, err = tx.ListStartedIdempotentOfEndedJobs(olderThan, limit)
+		// jobs that ended only just now are left to their worker (EndedSettle)
+		recs, err = tx.ListStartedIdempotentOfEndedJobs(olderThan, x.cfg.Now().Add(-x.cfg.EndedSettle), limit)
 		return err
 	}); err != nil {
 		return ReconcileSummary{}, fmt.Errorf("approvals: list started records: %w", err)
@@ -119,7 +139,7 @@ func (x *Executor) reconcileOne(ctx context.Context, envFor EnvFunc, rec store.I
 			return err
 		}
 		for i := range as {
-			if as[i].IdemKey == rec.Key {
+			if as[i].ExecIdemKey() == rec.Key {
 				approval = &as[i]
 			}
 		}
@@ -130,11 +150,33 @@ func (x *Executor) reconcileOne(ctx context.Context, envFor EnvFunc, rec store.I
 	if jobFound && !job.State.Terminal() {
 		return false, nil // the active job reconciles its own record
 	}
+	if jobFound && !job.EndedAt.IsZero() && x.cfg.Now().Sub(job.EndedAt) < x.cfg.EndedSettle {
+		// the job ended only just now: its worker may still be inside a long
+		// call until it notices (a lease renewal, the call's stop check)
+		return false, nil
+	}
 
 	meta := orphanMeta{tool: rec.Tool}
-	out := Outcome{State: OutcomeUnknown, Reason: "the job ended before the outcome was recorded; please verify the action", Reconciled: true}
 	if approval != nil {
-		meta = orphanMeta{tool: approval.Tool, argsHash: approval.ArgsHash, risk: approval.Risk}
+		meta = orphanMeta{tool: approval.Tool, argsHash: approval.ExecArgsHash(), risk: approval.Risk}
+	}
+	if rec.Suspended {
+		// suspended under the lease with nothing in flight, and never
+		// resumed: what ran is recorded and the rest did not run
+		s, _ := decodeSuspension(&rec)
+		out := stoppedOutcome(s.Items, s.Resume)
+		if badSuspension(&rec) {
+			out = Outcome{State: OutcomeUnknown, Reason: reasonBadSuspension}
+		}
+		out.Reconciled = true
+		// a contradiction the suspended attempt recorded makes it unknown
+		if err := x.finishOrphan(ctx, rec, approval, jobID, meta, x.orphanLeftOut(contradicted(out), approval)); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	out := Outcome{State: OutcomeUnknown, Reason: reasonOrphanUnrecorded, Result: withItems(ownItems(&rec)), Reconciled: true}
+	if approval != nil {
 		if tool, ok := x.reg.Get(approval.Tool); ok {
 			if rc, ok := tool.(tools.Reconciler); ok {
 				checked, cred, err := x.checkOrphan(ctx, envFor, rc, rec, approval)
@@ -148,10 +190,20 @@ func (x *Executor) reconcileOne(ctx context.Context, envFor EnvFunc, rec store.I
 			}
 		}
 	}
-	if err := x.finishOrphan(ctx, rec, approval, jobID, meta, out); err != nil {
+	if err := x.finishOrphan(ctx, rec, approval, jobID, meta, x.orphanLeftOut(contradicted(out), approval)); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// orphanLeftOut adds the note on the items a partial approval left out,
+// as the executor does for a live job.
+func (x *Executor) orphanLeftOut(out Outcome, a *store.Approval) Outcome {
+	if a == nil {
+		return out
+	}
+	tool, _ := x.reg.Get(a.Tool)
+	return leftOutOf(out, tool, a)
 }
 
 // checkOrphan asks the tool what became of the call. It returns the outcome
@@ -160,8 +212,10 @@ func (x *Executor) reconcileOne(ctx context.Context, envFor EnvFunc, rec store.I
 // credentials, or a check that still fails once the record is older than
 // OrphanGiveUp, yields unknown with a fixed reason; nothing is executed.
 func (x *Executor) checkOrphan(ctx context.Context, envFor EnvFunc, rc tools.Reconciler, rec store.IdemRecord, a *store.Approval) (*Outcome, string, error) {
+	// the records a suspended attempt left are kept whatever is settled
+	own := withItems(ownItems(&rec))
 	unknown := func(reason string) *Outcome {
-		return &Outcome{State: OutcomeUnknown, Reason: reason, Reconciled: true}
+		return &Outcome{State: OutcomeUnknown, Reason: reason, Result: own, Reconciled: true}
 	}
 	env, err := envFor(ctx, rec.UserID)
 	switch {
@@ -175,10 +229,14 @@ func (x *Executor) checkOrphan(ctx context.Context, envFor EnvFunc, rc tools.Rec
 		return nil, "", fmt.Errorf("approvals: environment for user: %w", err)
 	}
 	cred := env.Creds.Kind()
-	r, err := rc.Reconcile(ctx, env, a.Args, tools.ExecInfo{IdemKey: a.IdemKey, TargetETag: a.TargetETag})
+	r, err := rc.Reconcile(ctx, env, a.ExecArgs(), tools.ExecInfo{IdemKey: a.ExecIdemKey(), TargetETag: a.TargetETag})
 	switch {
+	case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && x.givenUp(rec):
+		// a check that never fits the caller's deadline (a large call) must
+		// not hold the task forever: past the give-up age it is unknown
+		return unknown(reasonGaveUp), cred, nil
 	case err != nil && ctx.Err() != nil:
-		// cut short by the caller's deadline: the tool could not tell
+		// cut short by the caller's deadline or a shutdown: the tool could not tell
 		return nil, cred, fmt.Errorf("approvals: reconcile: %w", err)
 	case err != nil && errors.Is(err, ocisclient.ErrUnauthorized) && x.givenUp(rec):
 		return unknown(reasonGaveUp), cred, nil
@@ -187,20 +245,52 @@ func (x *Executor) checkOrphan(ctx context.Context, envFor EnvFunc, rc tools.Rec
 	case err != nil:
 		return nil, cred, nil
 	}
+	// records a suspended attempt left tell what the call itself did
+	r.Result = merged(ownItems(&rec), r.Result)
 	switch r.State {
 	case tools.ReconDone:
 		return &Outcome{State: OutcomeDone, Result: r.Result, Reconciled: true}, cred, nil
 	case tools.ReconFailed:
-		return &Outcome{State: OutcomeFailed, Reason: cutRationale(r.Reason, maxReason), Reconciled: true}, cred, nil
+		return &Outcome{State: OutcomeFailed, Reason: cutRationale(r.Reason, maxReason), Result: itemsOnly(r.Result), Reconciled: true}, cred, nil
 	case tools.ReconRetry:
-		return &Outcome{State: OutcomeFailed, Reason: notRetried, Reconciled: true}, cred, nil
+		if partlyRan(r.Result.Items) {
+			// some items ran: the call is not "not run"
+			return &Outcome{State: OutcomeUnknown, Reason: reasonPartlyRun, Result: itemsOnly(r.Result), Reconciled: true}, cred, nil
+		}
+		// certainly never ran: the items found not yet run say so
+		res := itemsOnly(r.Result)
+		if len(res.Items) > 0 {
+			res = withItems(tools.NotRun(res.Items))
+		}
+		return &Outcome{State: OutcomeFailed, Reason: notRetried, Result: res, Reconciled: true}, cred, nil
 	}
-	return nil, cred, nil
+	// the check ran and could not tell (ReconUnknown): say so, with the
+	// records it found (merged keeps their summary)
+	return &Outcome{State: OutcomeUnknown, Reason: reasonOrphanUnknown, Result: itemsOnly(r.Result), Reconciled: true}, cred, nil
 }
+
+// partlyRan reports whether a Retry verdict's records show work: an item
+// done. Items that had not run are recorded as unknown (tools.Reorganize),
+// and a skipped (its source changed) or failed item (its destination was
+// taken) was not acted on, so records of only those mean nothing ran.
+func partlyRan(items []tools.ItemRecord) bool {
+	for _, it := range items {
+		if it.Status == tools.ItemDone {
+			return true
+		}
+	}
+	return false
+}
+
+// itemsOnly keeps the summary and the item records of a reconcile result.
+func itemsOnly(r tools.Result) tools.Result { return tools.Result{Summary: r.Summary, Items: r.Items} }
 
 // finishOrphan records the outcome without a lease and without a step: the
 // job is over.
 func (x *Executor) finishOrphan(ctx context.Context, rec store.IdemRecord, a *store.Approval, jobID string, meta orphanMeta, out Outcome) error {
+	// detached: an outcome settled at the caller's deadline is still recorded
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 	payload := encode(out)
 	idemState, apState := statesOf(out)
 	return x.st.InTx(ctx, func(tx store.Tx) error {

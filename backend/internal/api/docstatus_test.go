@@ -15,6 +15,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/auth"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
+	"github.com/owncloud/ocis-agent/backend/internal/tools"
 )
 
 // The status column of the error-code table in docs/api.md lists exactly the
@@ -44,6 +45,7 @@ func TestAPIDocErrorStatuses(t *testing.T) {
 		store.ErrConflict, store.ErrExpired, auth.ErrUnauthenticated, auth.ErrNoLoginName, auth.ErrCredentialInvalid,
 		auth.ErrNotConfirmed, auth.ErrRevokeIncomplete, ocisclient.ErrUnauthorized, ocisclient.ErrNotFound,
 		ocisclient.ErrTooEarly, context.DeadlineExceeded, &http.MaxBytesError{}, store.ErrFenceLost,
+		tools.ErrInconsistentSelection, approvals.ErrTampered,
 	} {
 		st, code, _ := mapError(err)
 		add(code, st)

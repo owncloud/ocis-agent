@@ -12,10 +12,15 @@ func init() { register("IdempotencyOfEndedJobs", runIdempotencyOfEndedJobs) }
 
 func listEndedIdem(t *testing.T, st store.Store, olderThan time.Time, limit int) []store.IdemRecord {
 	t.Helper()
+	return listEndedIdemBefore(t, st, olderThan, olderThan.Add(1000*time.Hour), limit)
+}
+
+func listEndedIdemBefore(t *testing.T, st store.Store, olderThan, endedBefore time.Time, limit int) []store.IdemRecord {
+	t.Helper()
 	var out []store.IdemRecord
 	err := st.View(bg(), func(tx store.Tx) error {
 		var err error
-		out, err = tx.ListStartedIdempotentOfEndedJobs(olderThan, limit)
+		out, err = tx.ListStartedIdempotentOfEndedJobs(olderThan, endedBefore, limit)
 		return err
 	})
 	if err != nil {
@@ -125,6 +130,26 @@ func runIdempotencyOfEndedJobs(t *testing.T, f Factory) {
 		got := idemKeys(listEndedIdem(t, st, clk.Now(), 100))
 		if len(got) != 1 || got[0] != cancelled.ID+":c1:h" {
 			t.Fatalf("keys = %v, want only the cancelled job's record", got)
+		}
+	})
+
+	t.Run("only jobs that ended at or before endedBefore are listed", func(t *testing.T) {
+		st, clk := open(t, f)
+		mustUser(t, st, "u1")
+		early := addJob(t, st, "u1", "early")
+		cancelJob(t, st, "u1", early.ID)
+		clk.Advance(time.Minute)
+		late := addJob(t, st, "u1", "late")
+		cancelJob(t, st, "u1", late.ID)
+		mustBegin(t, st, "u1", late.ID+":c1:h")
+		mustBegin(t, st, "u1", early.ID+":c1:h")
+		mustBegin(t, st, "u1", "ghost-job:c1:h") // a vanished job always counts
+		got := idemKeys(listEndedIdemBefore(t, st, clk.Now(), clk.Now().Add(-30*time.Second), 0))
+		if fmt.Sprint(got) != fmt.Sprint([]string{early.ID + ":c1:h", "ghost-job:c1:h"}) {
+			t.Fatalf("keys = %v, want the early job's and the vanished one's", got)
+		}
+		if n := len(listEndedIdemBefore(t, st, clk.Now(), clk.Now(), 0)); n != 3 {
+			t.Fatalf("at the late job's end: %d records, want 3", n)
 		}
 	})
 

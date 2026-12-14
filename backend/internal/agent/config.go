@@ -23,7 +23,11 @@ type Config struct {
 	// (AGENT_USER_DAILY_TOKENS, required): the budget is
 	// store.DailyBudget(Policy.DailyTokens, UserDailyTokens).
 	UserDailyTokens int64
-	Now             func() time.Time
+	// StopCheckEvery is the least time between two stop checks of one long
+	// call (tools.Env.Stopped, asked before every item of a reorganization):
+	// 0 is the default 2s, < 0 checks before every item (tests).
+	StopCheckEvery time.Duration
+	Now            func() time.Time
 }
 
 // DefaultConfig returns the default limits.
@@ -36,6 +40,7 @@ func DefaultConfig() Config {
 		PausedDelay:  5 * time.Minute,
 		// = the approvals.Config.RetrySettle default
 		ShutdownRequeueDelay: 2 * time.Minute,
+		StopCheckEvery:       2 * time.Second,
 		Now:                  time.Now,
 	}
 }
@@ -60,6 +65,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.ShutdownRequeueDelay == 0 {
 		c.ShutdownRequeueDelay = d.ShutdownRequeueDelay
+	}
+	if c.StopCheckEvery == 0 {
+		c.StopCheckEvery = d.StopCheckEvery
 	}
 	if c.Now == nil {
 		c.Now = d.Now

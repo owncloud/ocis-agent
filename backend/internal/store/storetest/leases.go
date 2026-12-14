@@ -94,6 +94,76 @@ func runLeases(t *testing.T, f Factory) {
 		}
 	})
 
+	t.Run("AssertLastClaim holds until the job's next claim, whatever its state", func(t *testing.T) {
+		st, clk := open(t, f)
+		mustUser(t, st, "u1")
+		mustUser(t, st, "u2")
+		last := func(user, job string, fence int64) error {
+			return st.InTx(bg(), func(tx store.Tx) error { return tx.AssertLastClaim(user, job, fence) })
+		}
+		j1 := addJob(t, st, "u1", "j1")
+		clk.Advance(time.Second)
+		j2 := addJob(t, st, "u1", "j2")
+		if err := last("u1", j1.ID, 0); !errors.Is(err, store.ErrFenceLost) {
+			t.Errorf("never claimed: err = %v, want ErrFenceLost", err)
+		}
+		if err := last("u1", "nope", 1); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("unknown job: err = %v, want ErrNotFound", err)
+		}
+		c1 := mustClaim(t, st, "w1")
+		if c1.Job.ID != j1.ID {
+			t.Fatalf("claimed %s, want %s", c1.Job.ID, j1.ID)
+		}
+		if err := last("u1", j1.ID, c1.Fence); err != nil {
+			t.Fatalf("current claim: %v", err)
+		}
+		if err := last("u2", j1.ID, c1.Fence); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("another user: err = %v, want ErrNotFound", err)
+		}
+		if err := last("u1", j2.ID, c1.Fence); !errors.Is(err, store.ErrFenceLost) {
+			t.Errorf("another job: err = %v, want ErrFenceLost", err)
+		}
+		// cancelled, and another job of the user claimed after the lease
+		// ran out: the user's fence moved, this job had no newer claim
+		mustTx(t, st, func(tx store.Tx) error { return tx.CancelJob("u1", j1.ID) })
+		clk.Advance(3 * time.Minute)
+		c2 := mustClaim(t, st, "w2")
+		if c2.Job.ID != j2.ID {
+			t.Fatalf("claimed %s, want %s", c2.Job.ID, j2.ID)
+		}
+		if err := last("u1", j1.ID, c1.Fence); err != nil {
+			t.Fatalf("cancelled job after another job's claim: %v", err)
+		}
+		if err := last("u1", j2.ID, c2.Fence); err != nil {
+			t.Fatalf("the other job's claim: %v", err)
+		}
+		// a release keeps the job's fence
+		release(t, st, c2, store.JobQueued)
+		if err := last("u1", j2.ID, c2.Fence); err != nil {
+			t.Errorf("after release: %v", err)
+		}
+		// reaped, requeued and claimed again: the old claim is not the last
+		c3 := mustClaim(t, st, "w3")
+		clk.Advance(3 * time.Minute)
+		mustTx(t, st, func(tx store.Tx) error {
+			_, err := tx.ReapExpired(5, func(int) time.Duration { return 0 })
+			return err
+		})
+		if err := last("u1", j2.ID, c3.Fence); err != nil {
+			t.Errorf("reaped, not yet claimed again: %v", err)
+		}
+		c4 := mustClaim(t, st, "w4")
+		if c4.Job.ID != j2.ID {
+			t.Fatalf("claimed %s, want %s", c4.Job.ID, j2.ID)
+		}
+		if err := last("u1", j2.ID, c3.Fence); !errors.Is(err, store.ErrFenceLost) {
+			t.Errorf("after reap and a new claim: err = %v, want ErrFenceLost", err)
+		}
+		if err := last("u1", j2.ID, c4.Fence); err != nil {
+			t.Errorf("the new claim: %v", err)
+		}
+	})
+
 	t.Run("runs count every claim while attempts count only crashes", func(t *testing.T) {
 		st, clk := open(t, f)
 		mustUser(t, st, "u1")

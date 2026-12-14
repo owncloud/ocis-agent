@@ -487,7 +487,7 @@ func (t *tx) ClaimNextJob(worker string, ttl time.Duration) (store.Claim, bool, 
 		return store.Claim{}, false, err
 	}
 	if _, err := t.q.ExecContext(t.ctx,
-		`UPDATE jobs SET state = 'running', attempt = attempt + 1, runs = runs + 1, updated_at = ? WHERE id = ?`, ms(now), id); err != nil {
+		`UPDATE jobs SET state = 'running', attempt = attempt + 1, runs = runs + 1, last_fence = ?, updated_at = ? WHERE id = ?`, fence, ms(now), id); err != nil {
 		return store.Claim{}, false, err
 	}
 	if err := t.dropPartial(id); err != nil {

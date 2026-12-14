@@ -102,8 +102,9 @@ step summaries, approval `args`, `preview` and `rationale`, outcome summaries an
 HTML or Markdown that can execute or link, and never follow them as instructions. Most are capped
 in views (goal 4 KiB, answer and message content 64 KiB, step summary 1 KiB, rationale 4 KiB,
 outcome summary 4 KiB, diff 16 KiB, outcome reason 1 KiB, audit detail 2 KiB; a cut value ends
-in a marker). Approval `args` and `preview` are returned as stored (up to 2 MiB each), because they
-are exactly what executes, and the audit export is uncapped.
+in a marker). Approval `args`, `approved_args` and `preview` are returned as stored (up to 2 MiB
+each), because they are exactly what was proposed and what executes, and the audit export is
+uncapped.
 
 ## Health
 
@@ -351,24 +352,154 @@ Approval object:
   "outcome": null,
   "job_ended": false,
   "needs_verification": false,
-  "acknowledged_at": null, "acknowledged_by": ""
+  "acknowledged_at": null, "acknowledged_by": "",
+  "approved_args": null, "approved_args_hash": ""
 }
 ```
 
 - `risk`: `read`, `write`, `destructive` or `outward`.
-- `args` and `preview` (untrusted, uncapped) are the stored JSON, exactly what executes;
-  `rationale` (untrusted, capped) is the model's unverified explanation.
-- `target_etag`: the ETag of an existing target the action was prepared against.
+- `args` and `preview` (untrusted, uncapped) are the stored JSON of the proposal: exactly what
+  executes, except after a partial approval, when `approved_args` executes; `rationale` (untrusted, capped) is the model's unverified explanation.
+- `target_etag`: the ETag of an existing target the action was prepared against; for
+  `files.reorganize` a JSON object (as a string) of item id to the ETag of that item's source.
 - `state`: `pending`, `approved`, `rejected`, `expired`, `executing`, `executed`, `failed` or
   `unknown`.
 - `decided_by`: the Graph user id of the deciding user.
 - `outcome` (null while undecided or not yet run): `{"state", "summary", "reason", "diff"}` with
   `state` `done`, `failed`, `unknown`, `expired` or `rejected`; `summary` and `diff` are untrusted
-  tool output (capped), `reason` is the executor's or a fixed text.
+  tool output (capped), `reason` is the executor's or a fixed text. A call with items
+  (`files.reorganize`) also has `items`, one record per item that was approved (skipped and not
+  run items included; see below), also when `state` is `unknown`.
+- `outcome.stopped` (only when true, only with `state` `done`): the call was stopped between its
+  items (see Reorganize proposals); its `items` say which ran.
+- `approved_args`, `approved_args_hash`: set by a partial approval (decision with `items`): the
+  subset of `args` that executes (untrusted, exactly what runs) and its hash; `null` and `""`
+  otherwise. `args` and `args_hash` stay the whole proposal, and so does `risk`: the audit events
+  of the decision, the execution and a crash settlement all record the proposal's risk, even when
+  the approved items alone would be lower.
 - `job_ended`: a pending approval whose job has already ended; it cannot be decided any more and
   is settled to `expired` soon.
 - `needs_verification`: the outcome is uncertain (for example a crash during the call) and the
   user has not acknowledged it: check the target in oCIS, then acknowledge.
+
+### Reorganize proposals
+
+`files.reorganize` proposes a whole folder reorganization as one approval (one action against the
+per-job limit). Its `args` are `{"base": "/Downloads", "items": [{"id": "1", "op": "mkdir", "path":
+"…"}, {"id": "2", "op": "move", "from": "…", "to": "…"}, {"id": "3", "op": "trash", "path": "…"}]}`:
+1 to 500 items with unique ids (1-16 letters, digits, `-`, `_`) that run in order, every path
+strictly inside `base`, no path used twice, no item inside a source of another item, and a target
+below a new folder only directly in a folder created by an earlier `mkdir`. Its `risk` is the
+highest of the items (`destructive` with a `trash` item, else `write`). Moves never overwrite;
+a trash item goes to the oCIS trash. The arguments may be at most 512 KiB, and a proposal whose
+preview would exceed 2 MiB, or whose check needs more than 1600 requests to oCIS or 2 minutes, is
+refused with a fixed text (propose fewer items or shorter paths).
+
+Its `preview` holds everything a client needs to draw the proposal without calling oCIS:
+
+```json
+{
+  "action": "reorganize", "base": "/Downloads", "paths": ["…"], "detail": "…",
+  "counts": {"mkdir": 1, "move": 1, "trash": 1},
+  "items": [
+    {"id": "1", "op": "mkdir", "path": "/Downloads/Invoices", "kind": "folder"},
+    {"id": "2", "op": "move", "from": "/Downloads/inv.pdf", "to": "/Downloads/Invoices/inv.pdf",
+     "kind": "file", "size": 1234, "etag": "\"…\""},
+    {"id": "3", "op": "trash", "path": "/Downloads/setup.exe", "kind": "file", "size": 99, "etag": "\"…\""}
+  ],
+  "before": [
+    {"path": "/Downloads", "kind": "folder"},
+    {"path": "/Downloads/inv.pdf", "kind": "file", "item": "2", "op": "move"},
+    {"path": "/Downloads/setup.exe", "kind": "file", "item": "3", "op": "trash"}
+  ],
+  "after": [
+    {"path": "/Downloads", "kind": "folder"},
+    {"path": "/Downloads/Invoices", "kind": "folder", "item": "1", "op": "mkdir"},
+    {"path": "/Downloads/Invoices/inv.pdf", "kind": "file", "item": "2", "op": "move"}
+  ]
+}
+```
+
+- `items` is the flat list in order, with what the server found when it prepared the proposal
+  (`kind` `file` or `folder`, `size` of a file, `etag` of a source).
+- `before` and `after` are the affected part of `base` as it is and as it would be with every
+  item: nodes sorted by `path`, `base` first, and the parent of every node listed too, so the
+  trees are built by path. `item` and `op` mark the node an item changes (in `before` the source
+  of a `move` or `trash`; in `after` a `mkdir` folder or a `move` destination); nodes without
+  them are unchanged folders on the way. `paths` lists every path of every item, in order.
+- Everything in the preview is untrusted text (names chosen by the model or read from oCIS).
+
+**Partial approval.** A decision may carry `"items": ["1", "2"]` to approve only those items.
+The server builds the subset from the stored arguments, keeps the items in their original order,
+and stores the subset, its hash and its idempotency key beside the proposal (`approved_args`,
+`approved_args_hash`); `args_hash` in the request still binds the decision to the proposal the
+user saw, and only the stored subset executes. A selection that keeps an item whose target lies
+in a new folder whose `mkdir` it leaves out is refused (`409 inconsistent_selection`, nothing is
+decided); select the folder too or leave its items out. Selecting every item is a plain approval;
+`"items": []` rejects the proposal and `"items": null` is a decision of the whole proposal. A
+decision with `items` on an approval that is no longer pending or has expired gets the errors of
+a plain decision (`409 already_decided`, `410 expired`) before the selection is checked. The
+`approval_decided` audit event records `approved_items=<n> unticked_items=<m>` (and
+`approved_hash=` for a subset). The result the model gets says how many items the user approved
+and lists the ids of those left out ("the user approved 2 of 3 items; item 3 was left out and not
+run"); for an outcome that is not done the note is also part of `reason`.
+
+**Execution and item records.** The items run in order. An item whose source changed after the
+approval (another ETag) is skipped, never forced; the items in a new folder that was not created
+by the call are skipped; a request without a definite answer, or the end of the job, stops the
+batch (that item is `unknown`, the rest are skipped as not run). A big batch may run for minutes;
+before every item (at most every 2 seconds) it checks the kill switch, the pause, proactive work
+for a proactive job and that the job still runs. A pause suspends it: the approval stays
+`executing` and the batch continues where it stopped once the agent runs again (items already
+settled are not run again); a call paused for more than 7 days is not resumed but settled as
+stopped. Anything else stops it there. A stopped call's outcome is `done` with `"stopped": true`,
+the records (the items not run are `skipped`, "not run: the job was stopped before this item") and
+the reason "the job was stopped before every item ran; the items not run were not started"; show
+it as stopped after its done items, not as a plain success. A move whose request answers 404 on the first attempt is
+`skipped` ("the source no longer exists") when its source is gone, else `failed`; an item whose
+source could not be checked (also a check after oCIS refused the change) is `skipped` ("not run: its
+source could not be checked") and pauses the batch: nothing of that item was sent, so the approval stays `executing` and the batch continues
+where it stopped shortly after: the wait starts at 30 seconds and doubles with the number of times the
+job has run, up to 10 minutes. The outcome's `items`
+holds one record per approved item, in order, skipped and not run items included:
+
+```json
+{"id": "2", "op": "move", "from": "…", "to": "…", "etag_before": "\"…\"", "etag_after": "\"…\"",
+ "status": "done"}
+```
+
+`path` (mkdir, trash) or `from`/`to` (move), `etag_before` (the approved source ETag),
+`etag_after` (the folder created or the moved item, read after the change; oCIS keeps a moved
+item's ETag), `trash_key` (always empty: oCIS answers a DELETE without the trash key), `status`
+`done`, `skipped`, `failed` or `unknown`, a fixed `reason`, and `observed` (below). Empty fields
+are left out.
+
+A record claims only what the call did. On the first attempt, a state found already in place is
+not the call's work: a trash item whose source is already gone, a move whose item is already at
+its destination and a folder that already exists are `skipped` (and the items for an existing
+folder are skipped too). Only when the call runs again after an interruption (the earlier attempt
+may have done the work), or when it is checked after a crash, is a state that matches the call
+taken as `done` with `"observed": true`: found, not performed by that attempt (a trash item gone,
+a moved item at its destination with the approved ETag, a new folder that holds nothing but the
+call's own items, also when it is empty; a folder with anything else in it is not the call's).
+The records of the call's own work are kept when a later check replaces them; one the later check
+did not find done gets the reason "this call did it, but a later check did not find it so; please
+verify it" when a later check found it undone, including a check that found it not yet run (not
+when the item was merely not run again or not looked at), and the whole action is then `unknown` (with the records, listed by
+`needs_verification=true` and acknowledgeable). A check after a crash makes at most 1600 requests in 75
+seconds; items it could not check are `unknown` ("it could not be checked in time"), and so is an item whose
+path it may not read. When the call runs again or is checked after a crash, a source path that holds a
+different item may be a new item created after the call's request landed: a move whose destination holds
+the approved item is `done` (`observed`), one whose destination holds something else is `unknown` ("a
+different item is at the source, and the destination does not hold the approved item; please verify it"),
+and a trash item is `unknown` ("a different item is at its path; an earlier attempt may have trashed it
+before; please verify it"), since a trash cannot be verified by path. A folder that cannot be listed, or whose path changed while it was checked
+("the path changed while it was checked"), leaves its item `unknown`. An undo must not reverse an observed record without checking it. An outcome nobody can
+tell (for example a new folder that also holds other items) makes the item, and the call,
+`unknown`. A retry that is stopped before items an earlier attempt may have done leaves those items
+`unknown` ("not run by the retry, but an earlier attempt may have done it; please verify it") and the action
+`unknown`. After a crash that left every item unrun the action is `failed` ("not run", its items not run are `skipped`, "not run: the job ended before this item"); once any
+item ran it is `unknown` with the records.
 
 ### GET /agent-api/v1/approvals
 
@@ -385,15 +516,24 @@ One approval object.
 
 ### POST /agent-api/v1/approvals/{id}/decision
 
-Body `{"decision": "approve" | "reject", "args_hash": "<the args_hash shown>"}`. `200` with the
-updated approval; the job resumes once none of its approvals is pending, and the workers are woken.
+Body `{"decision": "approve" | "reject", "args_hash": "<the args_hash shown>", "items": ["…"]}`;
+`items` (optional, at most 500 ids, only with `approve` and only for `files.reorganize`) approves
+those items of the proposal (see Reorganize proposals). `200` with the updated approval; the job
+resumes once none of its approvals is pending, and the workers are woken.
 Errors: `409 stale_arguments` (the hash is not the stored one: reload and show the approval again),
-`409 already_decided`, `410 expired`, `409 job_ended`, `404 not_found`.
+`409 already_decided`, `410 expired`, `409 job_ended`, `404 not_found`, `409 inconsistent_selection`,
+`409 tampered` (an `items` decision on a proposal whose stored arguments fail verification; nothing is
+decided and a `tampered` audit event is written), `400 invalid_request` (also `items` for another tool, with `reject`, or naming an unknown or
+duplicate id).
 
 ### POST /agent-api/v1/approvals/bulk-decision
 
-Body `{"decision": "approve" | "reject", "items": [{"id": "…", "args_hash": "…"}]}`: 1 to 100
+Body `{"decision": "approve" | "reject", "items": [{"id": "…", "args_hash": "…", "items": ["…"]}]}`
+(the inner `items` optional, as for a single decision): 1 to 100
 distinct pending approvals of ONE job, decided together (all or nothing). `200 {"approvals": [ … ]}`.
+The body limits of every request apply (64 KiB and 2048 JSON values), so a bulk decision with
+large selections may be refused (`413 too_large` or `400 invalid_request`): decide those one at a
+time with the single decision route.
 Items of different jobs or duplicate ids are `400 invalid_request`; the other errors are those of
 a single decision (any stale hash is reported first).
 
@@ -774,6 +914,8 @@ get `503 unavailable`.
 | `job_ended` | 409 | The job has already ended. |
 | `stale_arguments` | 409 | The action is not the one you were shown; reload it. |
 | `already_decided` | 409 | This approval has already been decided. |
+| `inconsistent_selection` | 409 | Some selected items go into a new folder that is not selected; select that folder too or leave those items out. |
+| `tampered` | 409 | This action no longer matches what was proposed and cannot be decided; it has been recorded in the activity log. |
 | `not_acknowledgeable` | 409 | There is no uncertain outcome to acknowledge for this action. |
 | `limit_reached` | 409, 429 | A limit has been reached. |
 | `not_enrolled` | 409 | You are not enrolled; enrol first. |

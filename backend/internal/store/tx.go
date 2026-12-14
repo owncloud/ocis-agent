@@ -170,6 +170,14 @@ type Tx interface {
 	// to prove the caller still owns the job. ErrNotFound if there is no such
 	// job, ErrConflict if it is terminal, ErrFenceLost otherwise.
 	AssertLease(userID, jobID string, fence int64) error
+	// AssertLastClaim succeeds only if fence is the fence of the job's
+	// latest claim: no claim of THIS job came after the one that got it,
+	// whatever the job's state now (claims of the user's other jobs do not
+	// count; release, cancel and reap keep it). ErrNotFound for no such job
+	// of the user, ErrFenceLost otherwise (also for a job never claimed).
+	// Use it in the transaction in which a stale-looking attempt settles a
+	// record of a job that ended: a newer claim of the job may own it.
+	AssertLastClaim(userID, jobID string, fence int64) error
 	// RequeueJob releases the claim back to queued (as ReleaseJob does) and
 	// delays the next claim until notBefore (zero means now). applied is false
 	// if the job was no longer running.
@@ -210,6 +218,17 @@ type Tx interface {
 	// transaction as the approval_decided audit event and ResumeJobIfSettled,
 	// so a decision is never recorded without the job being resumed.
 	DecideApproval(userID, id string, decision ApprovalState, decidedBy, argsHash string) (Approval, error)
+	// ApprovalDecidable reports, without changing anything, whether the
+	// approval could be decided now: ErrNotFound, ErrConflict if it is not
+	// pending, ErrExpired if it is past its expiry (the store's clock), in
+	// the order DecideApproval checks them.
+	ApprovalDecidable(userID, id string) error
+	// DecideApprovalSubset approves a pending approval in part: like
+	// DecideApproval with decision approved (same errors, same transaction
+	// rules), and it stores sub as the approved arguments, hash and key
+	// (Approval.ExecArgs). ErrInvalid also if sub's args are not valid
+	// JSON or its hash or key is empty or equal to the original's.
+	DecideApprovalSubset(userID, id, decidedBy, argsHash string, sub ApprovedSubset) (Approval, error)
 	// TransitionApproval is the worker's compare-and-swap between states, for
 	// the edges ApprovalTransitionAllowed permits. ErrInvalid for any other
 	// edge, ErrNotFound, ErrConflict if the current state is not from.
@@ -257,9 +276,27 @@ type Tx interface {
 	// the server (job id, call id, arguments hash), never taken from user input.
 	BeginIdempotent(rec IdemRecord) (existing *IdemRecord, err error)
 	// FinishIdempotent moves a started record to done or failed and stores the
-	// result. ErrInvalid for other states or malformed JSON, ErrNotFound, and
+	// result (clearing Suspended and SettleUntil). ErrInvalid for other states or malformed JSON, ErrNotFound, and
 	// ErrConflict if the record is not started.
 	FinishIdempotent(userID, key string, state IdemState, result json.RawMessage) error
+	// SuspendIdempotent marks a started record suspended and stores the
+	// partial result (valid JSON, else ErrInvalid); it stays started. Call it
+	// only under the job's lease and after the call returned (see
+	// IdemRecord.Suspended). ErrNotFound, ErrConflict if not started.
+	SuspendIdempotent(userID, key string, result json.RawMessage) error
+	// NoteIdempotent stores a partial result on a started record without
+	// suspending it (valid JSON, else ErrInvalid): the items an interrupted
+	// call performed before a request whose outcome is unknown. Its clock
+	// and marks stay. ErrNotFound, ErrConflict if not started.
+	NoteIdempotent(userID, key string, result json.RawMessage) error
+	// ResumeIdempotent clears the suspension of a suspended record (and its
+	// SettleUntil), keeps its result and sets started_at to now (the resumed
+	// attempt starts now).
+	// ErrNotFound, ErrConflict if it is not a suspended started record.
+	ResumeIdempotent(userID, key string) error
+	// DeferIdempotent sets (or with a zero time clears) SettleUntil of a
+	// started record. ErrNotFound, ErrConflict if it is not started.
+	DeferIdempotent(userID, key string, until time.Time) error
 	// GetIdempotent returns the user's record, or ErrNotFound.
 	GetIdempotent(userID, key string) (IdemRecord, error)
 	// ListStartedIdempotent returns started records with started_at <=
@@ -271,10 +308,12 @@ type Tx interface {
 	// ListStartedIdempotentOfEndedJobs returns the same records as
 	// ListStartedIdempotent, but only those whose job (the key's prefix before
 	// the first ":", a job of the record's user) has ended (succeeded, failed,
-	// cancelled) or no longer exists, oldest first. Records of active jobs are
-	// left out, so they cannot hide the records of ended jobs behind them.
-	// limit <= 0 means 100; the maximum is 1000.
-	ListStartedIdempotentOfEndedJobs(olderThan time.Time, limit int) ([]IdemRecord, error)
+	// cancelled) at or before endedBefore (jobs.ended_at) or no longer
+	// exists, oldest first. Records of active jobs and of jobs that ended
+	// only just now are left out, so they cannot hide the records of jobs
+	// ended long enough behind them. limit <= 0 means 100; the maximum is
+	// 1000.
+	ListStartedIdempotentOfEndedJobs(olderThan, endedBefore time.Time, limit int) ([]IdemRecord, error)
 
 	// PausePolicy pauses the agent for reason unless a pause that outranks it
 	// is already in place (see PauseSupersedes). changed is false if nothing

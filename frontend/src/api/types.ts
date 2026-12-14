@@ -208,11 +208,37 @@ export type ApprovalState =
 
 export type Risk = 'read' | 'write' | 'destructive' | 'outward'
 
+export type ItemStatus = 'done' | 'skipped' | 'failed' | 'unknown'
+
+export type ItemOp = 'mkdir' | 'move' | 'trash'
+
+// One item record of a call with items (files.reorganize); untrusted paths
+// and ETags, fixed reason. Empty fields are absent.
+export interface ItemRecord {
+  id: string
+  op: ItemOp | (string & {})
+  path?: string
+  from?: string
+  to?: string
+  etag_before?: string
+  etag_after?: string
+  trash_key?: string
+  status: ItemStatus | (string & {})
+  reason?: string
+  // done because the state was found, not performed by that attempt (an
+  // earlier attempt's or the user's work); an undo must not reverse it
+  // unchecked
+  observed?: boolean
+}
+
 export interface Outcome {
   state: string // done, failed, unknown, rejected or expired
   summary: string // untrusted, capped
   reason: string
   diff: string // untrusted, capped
+  items?: ItemRecord[] // only for calls with items
+  // done, but stopped between its items (the items not run are skipped)
+  stopped?: boolean
 }
 
 export interface Approval {
@@ -237,6 +263,8 @@ export interface Approval {
   needs_verification: boolean // the outcome is uncertain and not acknowledged
   acknowledged_at: string | null // when the user said they checked the outcome
   acknowledged_by: string
+  approved_args: unknown // the approved subset of a partial approval (what executes), else null; untrusted
+  approved_args_hash: string // its hash, else ""
 }
 
 export type ApprovalPage = Page<'approvals', Approval>

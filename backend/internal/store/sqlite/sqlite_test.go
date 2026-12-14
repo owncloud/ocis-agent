@@ -228,6 +228,12 @@ func TestJobEndedAtBackfill(t *testing.T) {
 	// back to the schema before the migration (0012, so the later ones are
 	// undone too), with an updated_at to copy
 	for _, q := range []string{
+		`ALTER TABLE jobs DROP COLUMN last_fence`,
+		`ALTER TABLE approvals DROP COLUMN approved_args`,
+		`ALTER TABLE approvals DROP COLUMN approved_args_hash`,
+		`ALTER TABLE approvals DROP COLUMN approved_idem_key`,
+		`ALTER TABLE idempotency DROP COLUMN suspended`,
+		`ALTER TABLE idempotency DROP COLUMN settle_until`,
 		`DROP TABLE job_skills`,
 		`DROP TABLE skill_choices`,
 		`DROP TABLE conversation_items`,

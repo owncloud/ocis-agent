@@ -44,7 +44,7 @@ func (w *watchFixture) userEnv(u string) tools.Env {
 // like the runner around an approved call that is done.
 func (w *watchFixture) agentWrite(u string, paths []string, write func()) {
 	w.t.Helper()
-	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), paths)
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), paths, paths, false)
 	write()
 	if after != nil {
 		after(bg, true)
@@ -121,7 +121,7 @@ func TestOwnWriteOutsideTheWatchFoldersDoesNothing(t *testing.T) {
 	w.poll(w.scheduler())
 	w.fake.ResetRequests()
 	for _, p := range [][]string{{"/Other/a.md"}, {"/Documents2/a.md"}, {"/"}, nil} {
-		if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), p); after != nil {
+		if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), p, p, false); after != nil {
 			t.Errorf("BeforeWrite(%q) returned a function", p)
 		}
 	}
@@ -134,13 +134,13 @@ func TestOwnWriteNeedsAStoredBaselineAndProactiveWork(t *testing.T) {
 	w := newWatchFixture(t)
 	u := w.watchUsers(1)[0]
 	// no baseline yet
-	if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}); after != nil {
+	if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false); after != nil {
 		t.Error("a function without a baseline")
 	}
 	w.poll(w.scheduler())
 	w.enableProactive(u, 0, func(p *store.Policy) { p.ProactiveEnabled = false })
 	w.fake.ResetRequests()
-	if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}); after != nil {
+	if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false); after != nil {
 		t.Error("a function while proactive work is off")
 	}
 	if n := w.propfinds(); n != 0 {
@@ -227,7 +227,7 @@ func TestOwnWriteLeavesAMovedBaselineAlone(t *testing.T) {
 	w := newWatchFixture(t)
 	u := w.watchUsers(1)[0]
 	w.poll(w.scheduler())
-	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"})
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false)
 	if after == nil {
 		t.Fatal("no function")
 	}
@@ -263,7 +263,7 @@ func TestOwnWriteSkipsOnAStatError(t *testing.T) {
 			if when == "before" {
 				fail()
 			}
-			after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"})
+			after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false)
 			w.put(u, "/Documents/a.md")
 			if when == "after" {
 				fail()
@@ -288,7 +288,7 @@ func TestOwnWriteFinishesUnderACancelledContext(t *testing.T) {
 	w.ownCfg.Settle = time.Hour // a cancelled job must not wait for it
 	u := w.watchUsers(1)[0]
 	w.poll(w.scheduler())
-	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"})
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false)
 	w.put(u, "/Documents/a.md")
 	ctx, cancel := context.WithCancel(bg)
 	cancel()
@@ -443,7 +443,7 @@ func TestOwnWriteThatFailedClearsTheMark(t *testing.T) {
 	u := w.watchUsers(1)[0]
 	s := w.scheduler()
 	w.poll(s)
-	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"})
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false)
 	w.put(u, "/Documents/user.md")
 	w.clk.Advance(5 * time.Minute)
 	w.poll(s)
@@ -463,8 +463,8 @@ func TestOwnWriteMarksExpire(t *testing.T) {
 	u := w.watchUsers(1)[0]
 	s := w.scheduler()
 	w.poll(s)
-	w.ownWrites().markTTL = 50 * time.Millisecond
-	if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}); after == nil {
+	w.ownWrites().runningTTL = 50 * time.Millisecond
+	if after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false); after == nil {
 		t.Fatal("no function")
 	}
 	w.put(u, "/Documents/user.md")
@@ -481,7 +481,7 @@ func TestOwnWriteIsShortAfterTheJobEnded(t *testing.T) {
 	w := newWatchFixture(t)
 	u := w.watchUsers(1)[0]
 	w.poll(w.scheduler())
-	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"})
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false)
 	w.put(u, "/Documents/a.md")
 	w.fake.Hang("PROPFIND", "/remote.php/dav/spaces/drive-"+u)
 	ctx, cancel := context.WithCancel(bg)
@@ -497,11 +497,140 @@ func TestOwnWriteReportsA401(t *testing.T) {
 	w := newWatchFixture(t)
 	u := w.watchUsers(1)[0]
 	w.poll(w.scheduler())
-	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"})
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, []string{"/Documents/a.md"}, false)
 	w.upload(u, "/Documents/a.md")
 	w.fake.Fail("GET", "/remote.php/dav/spaces/drive-"+u+"/Documents/a.md", http.StatusUnauthorized, -1)
 	after(bg, true)
 	if got := w.f.unauthorizedUsers(); len(got) != 1 || got[0] != u {
 		t.Fatalf("HandleUnauthorized calls = %v, want one for %s", got, u)
+	}
+}
+
+// A long call (a reorganization of many items) keeps its mark for as long
+// as it runs; markTTL counts only from the start of the hook.
+func TestOwnWriteMarkLastsForTheWholeCall(t *testing.T) {
+	w := newWatchFixture(t)
+	u := w.watchUsers(1)[0]
+	s := w.scheduler()
+	w.poll(s)
+	o := w.ownWrites()
+	o.markTTL = 20 * time.Millisecond
+	after := o.BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md", "/Documents/b.md"}, nil, false)
+	if after == nil {
+		t.Fatal("no function")
+	}
+	time.Sleep(60 * time.Millisecond) // the batch runs longer than markTTL
+	if !o.Writing(u, "/Documents") {
+		t.Fatal("the mark ended while the call ran")
+	}
+	w.put(u, "/Documents/b.md")
+	after(bg, true)
+	if o.Writing(u, "/Documents") {
+		t.Fatal("the mark outlived its hook")
+	}
+}
+
+// Moved items are not postprocessed: the hook sends no postprocessing
+// check for them.
+func TestOwnWriteChecksPostprocessingOnlyForUploads(t *testing.T) {
+	w := newWatchFixture(t)
+	u := w.watchUsers(1)[0]
+	s := w.scheduler()
+	w.put(u, "/Documents/a.md")
+	w.poll(s)
+	paths := []string{"/Documents/a.md", "/Documents/sub/a.md"}
+	after := w.ownWrites().BeforeWrite(bg, w.userEnv(u), paths, nil, false)
+	if after == nil {
+		t.Fatal("no function")
+	}
+	w.fake.ResetRequests()
+	w.put(u, "/Documents/sub/a.md")
+	w.fake.ResetRequests()
+	after(bg, true)
+	for _, r := range w.fake.Requests() {
+		if r.Method == "GET" {
+			t.Fatalf("a postprocessing check for a move: %+v", r)
+		}
+	}
+	w.settle(s)
+	if jobs := w.fileJobs(u); len(jobs) != 0 {
+		t.Fatalf("the agent's own move started a review: %+v", jobs)
+	}
+}
+
+// A long write window (a big reorganization) is not rebaselined: a user
+// edit made in it must not be absorbed, so the next poll sees the change.
+func TestALongWriteWindowIsNotRebaselined(t *testing.T) {
+	w := newWatchFixture(t)
+	u := w.watchUsers(1)[0]
+	s := w.scheduler()
+	w.poll(s)
+	o := w.ownWrites()
+	o.cfg.MaxWindow = 20 * time.Millisecond
+	before := w.cursor(u).WatchETags["/Documents"]
+	after := o.BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, nil, true)
+	if after == nil {
+		t.Fatal("no function")
+	}
+	w.put(u, "/Documents/a.md")
+	time.Sleep(40 * time.Millisecond)
+	after(bg, true)
+	if got := w.cursor(u).WatchETags["/Documents"]; got != before {
+		t.Fatalf("baseline moved to %q after a long window", got)
+	}
+	if o.Writing(u, "/Documents") {
+		t.Fatal("the mark outlived its hook")
+	}
+	w.settle(s)
+	if n := len(w.fileJobs(u)); n != 1 {
+		t.Fatalf("%d file jobs, want 1 follow-up review", n)
+	}
+}
+
+// The window in which a user edit could be absorbed ends at the last stat
+// of the settle, not at the end of the call: a settle that takes the
+// window past MaxWindow is not rebaselined either.
+func TestAWindowLongOnlyThroughItsSettleIsNotRebaselined(t *testing.T) {
+	w := newWatchFixture(t)
+	w.ownCfg = OwnWritesConfig{Settle: 60 * time.Millisecond, MaxWait: 5 * time.Second, Poll: 5 * time.Millisecond, MaxWindow: 40 * time.Millisecond}
+	u := w.watchUsers(1)[0]
+	s := w.scheduler()
+	w.poll(s)
+	o := w.ownWrites()
+	before := w.cursor(u).WatchETags["/Documents"]
+	after := o.BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, nil, true)
+	if after == nil {
+		t.Fatal("no function")
+	}
+	w.put(u, "/Documents/a.md") // a quick call: done well inside MaxWindow
+	after(bg, true)
+	if got := w.cursor(u).WatchETags["/Documents"]; got != before {
+		t.Fatalf("baseline moved to %q although the settle ended past MaxWindow", got)
+	}
+}
+
+// MaxWindow bounds only calls of several requests (a reorganization): an
+// ordinary single write is rebaselined however long its window took.
+func TestALongWindowOfASingleWriteIsRebaselined(t *testing.T) {
+	w := newWatchFixture(t)
+	u := w.watchUsers(1)[0]
+	s := w.scheduler()
+	w.poll(s)
+	o := w.ownWrites()
+	o.cfg.MaxWindow = 20 * time.Millisecond
+	before := w.cursor(u).WatchETags["/Documents"]
+	after := o.BeforeWrite(bg, w.userEnv(u), []string{"/Documents/a.md"}, nil, false)
+	if after == nil {
+		t.Fatal("no function")
+	}
+	w.put(u, "/Documents/a.md")
+	time.Sleep(40 * time.Millisecond)
+	after(bg, true)
+	if got := w.cursor(u).WatchETags["/Documents"]; got == before {
+		t.Fatal("a single write's baseline was not moved")
+	}
+	w.settle(s)
+	if n := len(w.fileJobs(u)); n != 0 {
+		t.Fatalf("%d file jobs for the agent's own write", n)
 	}
 }

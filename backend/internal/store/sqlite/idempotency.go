@@ -14,7 +14,7 @@ const (
 	defaultIdemLimit = 100
 	maxIdemLimit     = 1000
 
-	idemColumns = `idem_key, user_id, tool, state, started_at, finished_at, result`
+	idemColumns = `idem_key, user_id, tool, state, started_at, finished_at, result, suspended, settle_until`
 )
 
 func scanIdem(row scanner) (store.IdemRecord, error) {
@@ -22,10 +22,15 @@ func scanIdem(row scanner) (store.IdemRecord, error) {
 	var state, result string
 	var started int64
 	var finished sql.NullInt64
-	if err := row.Scan(&r.Key, &r.UserID, &r.Tool, &state, &started, &finished, &result); err != nil {
+	var suspended, settle int64
+	if err := row.Scan(&r.Key, &r.UserID, &r.Tool, &state, &started, &finished, &result, &suspended, &settle); err != nil {
 		return store.IdemRecord{}, err
 	}
 	r.State = store.IdemState(state)
+	r.Suspended = suspended != 0
+	if settle != 0 {
+		r.SettleUntil = fromMS(settle)
+	}
 	r.StartedAt = fromMS(started)
 	if finished.Valid {
 		f := fromMS(finished.Int64)
@@ -75,7 +80,7 @@ func (t *tx) FinishIdempotent(userID, key string, state store.IdemState, result 
 		return store.Invalid("the idempotency result must be valid JSON")
 	}
 	res, err := t.q.ExecContext(t.ctx,
-		`UPDATE idempotency SET state = ?, finished_at = ?,
+		`UPDATE idempotency SET state = ?, finished_at = ?, suspended = 0, settle_until = 0,
 		     result = CASE WHEN ? = '' THEN result ELSE ? END
 		 WHERE idem_key = ? AND user_id = ? AND state = 'started'`,
 		string(state), ms(t.now()), string(result), string(result), key, userID)
@@ -88,6 +93,57 @@ func (t *tx) FinishIdempotent(userID, key string, state store.IdemState, result 
 			return err
 		}
 		return fmt.Errorf("%w: the idempotency record is %s", store.ErrConflict, cur.State)
+	}
+	return nil
+}
+
+// SuspendIdempotent implements store.Tx.
+func (t *tx) SuspendIdempotent(userID, key string, result json.RawMessage) error {
+	if len(result) == 0 || !json.Valid(result) {
+		return store.Invalid("the partial result must be valid JSON")
+	}
+	return t.markIdem(userID, key, `UPDATE idempotency SET suspended = 1, result = ?
+		 WHERE idem_key = ? AND user_id = ? AND state = 'started'`, string(result), key, userID)
+}
+
+// NoteIdempotent implements store.Tx.
+func (t *tx) NoteIdempotent(userID, key string, result json.RawMessage) error {
+	if len(result) == 0 || !json.Valid(result) {
+		return store.Invalid("the partial result must be valid JSON")
+	}
+	return t.markIdem(userID, key, `UPDATE idempotency SET result = ?
+		 WHERE idem_key = ? AND user_id = ? AND state = 'started'`, string(result), key, userID)
+}
+
+// ResumeIdempotent implements store.Tx.
+func (t *tx) ResumeIdempotent(userID, key string) error {
+	return t.markIdem(userID, key, `UPDATE idempotency SET suspended = 0, settle_until = 0, started_at = ?
+		 WHERE idem_key = ? AND user_id = ? AND state = 'started' AND suspended = 1`, ms(t.now()), key, userID)
+}
+
+// DeferIdempotent implements store.Tx.
+func (t *tx) DeferIdempotent(userID, key string, until time.Time) error {
+	var v int64
+	if !until.IsZero() {
+		v = ms(until)
+	}
+	return t.markIdem(userID, key, `UPDATE idempotency SET settle_until = ?
+		 WHERE idem_key = ? AND user_id = ? AND state = 'started'`, v, key, userID)
+}
+
+// markIdem runs an update of one record; no row is ErrNotFound or
+// ErrConflict.
+func (t *tx) markIdem(userID, key, query string, args ...any) error {
+	res, err := t.q.ExecContext(t.ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("sqlite: update idempotent call: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		cur, err := t.GetIdempotent(userID, key)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: the idempotency record is %s (suspended %v)", store.ErrConflict, cur.State, cur.Suspended)
 	}
 	return nil
 }
@@ -112,26 +168,29 @@ func (t *tx) ListStartedIdempotent(olderThan time.Time, limit int) ([]store.Idem
 // ListStartedIdempotentOfEndedJobs implements store.Tx. The job id is the
 // key's prefix before the first ":" (the whole key if it has none), matched
 // against the record user's jobs only.
-func (t *tx) ListStartedIdempotentOfEndedJobs(olderThan time.Time, limit int) ([]store.IdemRecord, error) {
+func (t *tx) ListStartedIdempotentOfEndedJobs(olderThan, endedBefore time.Time, limit int) ([]store.IdemRecord, error) {
 	return t.listIdem(
-		`SELECT i.idem_key, i.user_id, i.tool, i.state, i.started_at, i.finished_at, i.result
+		`SELECT i.idem_key, i.user_id, i.tool, i.state, i.started_at, i.finished_at, i.result, i.suspended, i.settle_until
 		 FROM idempotency i
 		 LEFT JOIN jobs j ON j.user_id = i.user_id AND j.id = CASE
 		     WHEN instr(i.idem_key, ':') > 0 THEN substr(i.idem_key, 1, instr(i.idem_key, ':') - 1)
 		     ELSE i.idem_key END
 		 WHERE i.state = 'started' AND i.started_at <= ?
-		   AND (j.id IS NULL OR j.state IN `+terminalJobStates+`)
-		 ORDER BY i.started_at, i.idem_key LIMIT ?`, olderThan, limit)
+		   AND (j.id IS NULL OR (j.state IN `+terminalJobStates+` AND j.ended_at <= ?))
+		 ORDER BY i.started_at, i.idem_key LIMIT ?`, olderThan, limit, ms(endedBefore))
 }
 
-func (t *tx) listIdem(query string, olderThan time.Time, limit int) ([]store.IdemRecord, error) {
+// listIdem runs query with ms(olderThan), then extra (placed before the
+// limit), then the capped limit as its arguments.
+func (t *tx) listIdem(query string, olderThan time.Time, limit int, extra ...any) ([]store.IdemRecord, error) {
 	if limit <= 0 {
 		limit = defaultIdemLimit
 	}
 	if limit > maxIdemLimit {
 		limit = maxIdemLimit
 	}
-	rows, err := t.q.QueryContext(t.ctx, query, ms(olderThan), limit)
+	args := append(append([]any{ms(olderThan)}, extra...), limit)
+	rows, err := t.q.QueryContext(t.ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
