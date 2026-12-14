@@ -578,7 +578,7 @@ func TestSendMessagePausedOrKilledIsAccepted(t *testing.T) {
 	m := decode(t, rec)
 	agent, _ := m["agent"].(map[string]any)
 	job, _ := m["job"].(map[string]any)
-	if len(m) != 3 || len(agent) != 3 || len(job) != 2 {
+	if len(m) != 3 || len(agent) != 3 || len(job) != 4 {
 		t.Errorf("document = %s", rec.Body.String())
 	}
 }

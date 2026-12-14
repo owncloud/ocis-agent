@@ -6,7 +6,7 @@ import { answer, messageOf, userMessage } from '../../test/chat'
 import type { Message, MessageJob } from '../../api/types'
 import type { PartialAnswer } from '../../stores/chat'
 
-const running = (): MessageJob => ({ id: 'j1', state: 'running', error: '', partial: '', partial_state: '' })
+const running = (): MessageJob => ({ id: 'j1', state: 'running', error: '', partial: '', partial_state: '', skill: '', skill_explicit: null })
 const writing = (text: string): Record<string, PartialAnswer> => ({ m1: { text, state: 'writing' } })
 
 const base = {

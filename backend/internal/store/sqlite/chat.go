@@ -31,7 +31,7 @@ func chatLimit(n int) int {
 func scanConversation(row scanner) (store.Conversation, error) {
 	var c store.Conversation
 	var created, updated int64
-	if err := row.Scan(&c.ID, &c.UserID, &c.Title, &created, &updated); err != nil {
+	if err := row.Scan(&c.ID, &c.UserID, &c.Title, &created, &updated, &c.SkillChoice); err != nil {
 		return store.Conversation{}, err
 	}
 	c.CreatedAt, c.UpdatedAt = fromMS(created), fromMS(updated)
@@ -150,7 +150,7 @@ func (t *tx) loadContexts(userID string, cs []store.Conversation) error {
 // checks use it too: they never read the context.
 func (t *tx) GetConversationHead(userID, id string) (store.Conversation, error) {
 	c, err := scanConversation(t.q.QueryRowContext(t.ctx,
-		`SELECT `+conversationColumns+` FROM conversations WHERE id = ? AND user_id = ?`, id, userID))
+		`SELECT `+conversationColumns+`, `+conversationChoice+` FROM conversations WHERE id = ? AND user_id = ?`, id, userID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.Conversation{}, store.ErrNotFound
 	}
@@ -186,7 +186,7 @@ func (t *tx) ListConversations(userID string, f store.ConversationFilter) ([]sto
 		args = append(args, userID, f.FileID)
 	}
 	args = append(append(args, cargs...), chatLimit(f.Limit))
-	rows, err := t.q.QueryContext(t.ctx, `SELECT `+conversationColumns+` FROM conversations WHERE user_id = ?`+
+	rows, err := t.q.QueryContext(t.ctx, `SELECT `+conversationColumns+`, `+conversationChoice+` FROM conversations WHERE user_id = ?`+
 		cond+` ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err

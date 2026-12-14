@@ -54,6 +54,16 @@ type Job struct {
 	// transition that ends it); zero while it is live.
 	EndedAt time.Time
 	JobPartial
+	// JobSkill is the skill the job runs with and the tools it may call
+	// (none: every tool). InsertJob sets it, NarrowJobSkill narrows it.
+	JobSkill
+	// Choice is the user's explicit choice of a chat job's message: the
+	// skill of a /name, "" for a lone "/", nil when the message chose
+	// nothing. It is written with the job (equal to JobSkill.Skill then) and
+	// never changes, while JobSkill may later be switched by the model; a
+	// plain follow-up inherits the conversation's newest choice
+	// (LastSkillChoice).
+	Choice *string
 }
 
 // PartialState says what the model of a running job is doing.
@@ -125,6 +135,8 @@ type JobSummary struct {
 	UpdatedAt   time.Time
 	EndedAt     time.Time
 	JobPartial
+	Skill     string  // the job's skill ("" without one)
+	Choice    *string // the user's explicit choice (Job.Choice)
 	StepCount int
 	TokensIn  int64
 	TokensOut int64
@@ -139,6 +151,8 @@ type JobStatus struct {
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	JobPartial
+	Skill  string  // the job's skill ("" without one)
+	Choice *string // the user's explicit choice (Job.Choice)
 }
 
 // MaxJobStatusIDs caps the ids of one JobStatuses call.

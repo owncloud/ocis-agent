@@ -21,6 +21,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/memory"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
 	"github.com/owncloud/ocis-agent/backend/internal/queue"
+	"github.com/owncloud/ocis-agent/backend/internal/skills"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
 )
 
@@ -103,9 +104,10 @@ type Deps struct {
 	Auth      Credentials
 	Gate      Decider
 	Queue     Waker
-	Memory    MemoryService // the memory routes answer 503 unavailable without it
-	Files     FileStater    // a conversation with a selection answers 503 unavailable without it
-	Catalog   llm.Catalog   // may be empty when no LLM is configured
+	Memory    MemoryService    // the memory routes answer 503 unavailable without it
+	Files     FileStater       // a conversation with a selection answers 503 unavailable without it
+	Catalog   llm.Catalog      // may be empty when no LLM is configured
+	Skills    *skills.Registry // the premade skills; nil: none
 	Cfg       Settings
 	Log       *slog.Logger     // default: discard
 	Now       func() time.Time // default: time.Now; the rate limiter's clock
@@ -275,6 +277,7 @@ func (s *Server) routes() {
 	s.handle("GET /agent-api/v1/audit/verify", s.verifyAudit)
 	s.handle("GET /agent-api/v1/audit/export", s.exportAudit, withTimeout(auditExportDeadline))
 	s.handle("POST /agent-api/v1/proactive/run", s.runProactive)
+	s.handle("GET /agent-api/v1/skills", s.listSkills)
 	s.handle("GET /agent-api/v1/events", s.streamEvents, withStream(eventsRouteTimeout))
 }
 

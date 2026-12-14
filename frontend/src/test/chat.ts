@@ -9,6 +9,8 @@ export const conversationOf = (id: string, over: Partial<Conversation> = {}): Co
   title: 'Conversation ' + id,
   created_at: '2026-01-01T10:00:00Z',
   updated_at: '2026-01-01T11:00:00Z',
+  skill_choice: null,
+  skill_bound: false,
   ...over
 })
 
@@ -32,6 +34,7 @@ export const jobOfMessage = (id: string, state: string, over: Partial<MessageJob
   error: '',
   partial: '',
   partial_state: '',
+  skill: '', skill_explicit: null,
   ...over
 })
 
@@ -116,7 +119,7 @@ export const chatHandler =
         list.unshift(m)
         const sent: Sent = {
           message: m,
-          job: { id: jobId, state: 'queued' },
+          job: { id: jobId, state: 'queued', skill: '', skill_explicit: null },
           agent: { paused: false, pause_reason: '', kill_switch: false },
           ...st.sent
         }

@@ -45,16 +45,16 @@ var errDailyChatJobs = newAPIError(http.StatusTooManyRequests, "limit_reached")
 
 var liveJobStates = []store.JobState{store.JobQueued, store.JobRunning, store.JobWaitingApproval}
 
-func conversationViewOf(c store.Conversation) conversationView {
+func (s *Server) conversationViewOf(c store.Conversation) conversationView {
 	return conversationView{
 		ID: c.ID, Title: c.Title, CreatedAt: timeView(c.CreatedAt), UpdatedAt: timeView(c.UpdatedAt),
-		Context: contextViewOf(c.Context),
+		Context: contextViewOf(c.Context), SkillChoice: s.inheritable(c), SkillBound: c.SkillChoice != nil,
 	}
 }
 
 // messageJobViewOf is the view of the job answering a user message.
 func messageJobViewOf(id string, js store.JobStatus) *messageJobView {
-	v := &messageJobView{ID: id, State: string(js.State), Error: capText(js.Error, maxReasonView)}
+	v := &messageJobView{ID: id, State: string(js.State), Error: capText(js.Error, maxReasonView), Skill: js.Skill, SkillExplicit: js.Choice}
 	v.Partial, v.PartialState = partialView(js.State, js.JobPartial)
 	return v
 }
@@ -132,7 +132,7 @@ func (s *Server) createConversation(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, conversationViewOf(c))
+	writeJSON(w, http.StatusCreated, s.conversationViewOf(c))
 	return nil
 }
 
@@ -196,7 +196,7 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) error
 			return err
 		}
 		entries, next, err = encodePage(list, limit, func(c store.Conversation) string { return c.ID },
-			func(c store.Conversation) (any, error) { return conversationViewOf(c), nil })
+			func(c store.Conversation) (any, error) { return s.conversationViewOf(c), nil })
 		return err
 	})
 	if err != nil {
@@ -244,7 +244,7 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, conversationViewOf(c))
+	writeJSON(w, http.StatusOK, s.conversationViewOf(c))
 	return nil
 }
 
@@ -279,7 +279,7 @@ func (s *Server) renameConversation(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, conversationViewOf(c))
+	writeJSON(w, http.StatusOK, s.conversationViewOf(c))
 	return nil
 }
 
@@ -425,8 +425,11 @@ func titleOf(content string) string {
 }
 
 // sendMessage is POST /agent-api/v1/conversations/{id}/messages with
-// {"content": "..."}. Checks in this order: the user is enrolled (409
-// not_enrolled), the conversation is theirs (404), fewer than
+// {"content": "..."}. A text that starts with the "/name" of a known skill
+// (parseSkillCommand) names it; an unknown "/name" is plain text.
+// Checks in this order: the user is enrolled (409 not_enrolled), the
+// conversation is theirs (404), a named skill fits its selection (400
+// skill_not_applicable), fewer than
 // maxLiveChatJobs live chat jobs (429 too_many_pending), fewer than
 // maxChatJobsPerDay chat jobs started this UTC day (429 limit_reached until
 // the next UTC midnight) and today's token budget not used up (429
@@ -437,6 +440,12 @@ func titleOf(content string) string {
 // uses it up too (the next try waits a second).
 // A paused agent or a kill switch does not refuse the message (the job
 // waits; the store does not claim it); the response's agent object says so.
+// The job runs with the named skill, with none after a lone "/", or else
+// with the skill of the conversation's newest explicit choice by its
+// current definition if it still exists (jobSkillFor; the choice is stored
+// with the job);
+// the Goal is the text exactly as sent. chat_message names the job's skill,
+// and a /name is also audited as skill_used (explicit).
 func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	var body messageBody
 	if err := decodeBody(w, r, &body); err != nil {
@@ -449,6 +458,7 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	if !validMessage(content) {
 		return errBadJSON
 	}
+	cmd := parseSkillCommand(content)
 	p, ok := principal(r.Context())
 	if !ok {
 		return errNoPrincipal
@@ -468,7 +478,11 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 		if err := enrolled(tx, p.UserID); err != nil {
 			return err
 		}
-		conv, err := tx.GetConversationHead(p.UserID, id)
+		conv, err := tx.GetConversation(p.UserID, id) // the selection decides the skill
+		if err != nil {
+			return err
+		}
+		js, choice, err := s.jobSkillFor(tx, p.UserID, conv, cmd)
 		if err != nil {
 			return err
 		}
@@ -506,7 +520,7 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 		default:
 			kill = kill || ks == store.KillSwitchOnValue
 		}
-		job, err := tx.InsertJob(store.Job{UserID: p.UserID, TriggerKind: store.TriggerChat, TriggerRef: conv.ID, Goal: content})
+		job, err := tx.InsertJob(store.Job{UserID: p.UserID, TriggerKind: store.TriggerChat, TriggerRef: conv.ID, Goal: content, JobSkill: js, Choice: choice})
 		if err != nil {
 			return err
 		}
@@ -523,17 +537,29 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 				}
 			}
 		}
+		detail := "job=" + job.ID
+		if job.Skill != "" {
+			detail += " skill=" + job.Skill
+		}
 		if _, err := tx.AppendAudit(audit.Event{
 			UserID: p.UserID, TS: now, JobID: job.ID, Kind: audit.KindChatMessage, Cred: "oidc", Outcome: "queued",
-			Detail: "job=" + job.ID,
+			Detail: detail,
 		}); err != nil {
 			return err
 		}
+		if choice != nil && *choice != "" {
+			if _, err := tx.AppendAudit(audit.Event{
+				UserID: p.UserID, TS: now, JobID: job.ID, Kind: audit.KindSkillUsed, Cred: "oidc", Outcome: "explicit",
+				Detail: "skill=" + job.Skill,
+			}); err != nil {
+				return err
+			}
+		}
 		mv := messageViewOf(msg)
-		mv.Job = messageJobViewOf(job.ID, store.JobStatus{State: job.State, Error: job.Error})
+		mv.Job = messageJobViewOf(job.ID, store.JobStatus{State: job.State, Error: job.Error, Skill: job.Skill, Choice: job.Choice})
 		v = sentView{
 			Message: mv,
-			Job:     sentJobView{ID: job.ID, State: string(job.State)},
+			Job:     sentJobView{ID: job.ID, State: string(job.State), Skill: job.Skill, SkillExplicit: job.Choice},
 			Agent:   agentView{Paused: pol.Paused, PauseReason: pol.PauseReason, KillSwitch: kill},
 		}
 		return nil

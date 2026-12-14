@@ -26,6 +26,7 @@ describe('activity kinds', () => {
       'policy_changed',
       'proactive_started',
       'proactive_skipped',
+      'skill_used',
       'token_created',
       'token_renewed',
       'token_deleted',
@@ -42,6 +43,7 @@ describe('activity kinds', () => {
 
   it('names the review events', () => {
     expect(kindLabel('proactive_started', t)).toBe('Review started')
+    expect(kindLabel('skill_used', t)).toBe('Skill used')
     expect(kindLabel('proactive_skipped', t)).toBe('Review skipped')
   })
 
@@ -79,7 +81,7 @@ describe('activity kinds', () => {
     const icons = new Set([
       'hourglass', 'checkbox-circle', 'time', 'tools', 'play-circle', 'forbid', 'brain', 'file-edit', 'task',
       'close-circle', 'chat-3', 'chat-delete', 'pause-circle', 'settings-3', 'search-eye', 'key-2', 'lock',
-      'alarm-warning', 'stop-circle'
+      'alarm-warning', 'stop-circle', 'magic'
     ])
     for (const k of KNOWN_KINDS) expect(icons.has(kindIcon(k))).toBe(true)
     expect(kindIcon('brand_new')).toBe('question')

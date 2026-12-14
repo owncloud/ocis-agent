@@ -13,6 +13,7 @@ import (
 	"github.com/owncloud/ocis-agent/backend/internal/llm"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
 	"github.com/owncloud/ocis-agent/backend/internal/queue"
+	"github.com/owncloud/ocis-agent/backend/internal/skills"
 	"github.com/owncloud/ocis-agent/backend/internal/store"
 	"github.com/owncloud/ocis-agent/backend/internal/tools"
 )
@@ -41,6 +42,10 @@ type Deps struct {
 	Env      EnvBuilder
 	Creds    Credentials
 	Cfg      Config
+	// Skills are the premade skills (optional: nil means none, so
+	// skills.use is never offered). A job's own skill and tools come from
+	// the database.
+	Skills *skills.Registry
 	// OwnWrites is optional: without it, the agent's approved writes into
 	// a watch folder start a follow-up file_event review.
 	OwnWrites OwnWrites
@@ -51,8 +56,10 @@ type Deps struct {
 
 // Runner runs one claimed job at a time: model turns, the gate and the tools.
 type Runner struct {
-	d     Deps
-	cfg   Config
+	d   Deps
+	cfg Config
+	// specs are every registry tool's spec; a turn sends those its job
+	// allows (jobSpecs)
 	specs []llm.ToolSpec
 	log   *slog.Logger
 	// partialWriters counts the running partial-answer writes and stream

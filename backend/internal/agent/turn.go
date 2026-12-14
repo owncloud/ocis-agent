@@ -31,14 +31,17 @@ func (r *Runner) turn(ctx context.Context, claim store.Claim, env tools.Env, cp 
 	if err != nil {
 		return true, err
 	}
-	sel, err := r.selection(ctx, claim.Job)
+	// the job's tools and conversation, from the database: a skills.use of
+	// the previous turn narrowed them
+	jc, err := r.jobContext(ctx, claim.Job)
 	if err != nil {
 		return true, err
 	}
+	sys := SystemPrompt(r.cfg.Now()) + r.skillText(jc) + excerpt + SelectionBlock(jc.items())
 	req := llm.CompletionRequest{
 		Model:     r.d.Catalog.Resolve(pol.Models[store.ModelTaskFor(claim.Job.TriggerKind)]),
-		Messages:  append([]llm.Message{{Role: llm.RoleSystem, Content: SystemPrompt(r.cfg.Now()) + excerpt + sel}}, cp.Messages...),
-		Tools:     r.specs,
+		Messages:  append([]llm.Message{{Role: llm.RoleSystem, Content: sys}}, cp.Messages...),
+		Tools:     r.jobSpecs(jc, cp.Messages),
 		MaxTokens: r.cfg.MaxTokens,
 	}
 	resp, p, err := r.complete(ctx, claim, req)

@@ -42,6 +42,8 @@ const messages: Record<string, (t: Gettext) => string> = {
   budget_exhausted: (t) => t("Today's token budget is used up. It resets at midnight UTC."),
   too_many_pending: (t) => t('Too many messages are still waiting for an answer. Try again later.'),
   not_enrolled: (t) => t('The agent is not set up for you yet. Set it up first.'),
+  skill_not_applicable: (t) => t('This skill does not fit the files and folders of this conversation.'),
+  bad_context: (t) => t('Choose 1 to 20 existing files or folders of your personal space, not its root or the agent folder.'),
   credentials_invalid: (t) => t('The agent has lost access to your files. Reconnect it.'),
   proactive_disabled: (t) => t('Proactive work is turned off. Turn it on in Settings first.'),
   kill_switch: (t) => t('The operator has stopped the agent for now.'),

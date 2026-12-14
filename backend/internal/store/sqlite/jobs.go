@@ -18,7 +18,16 @@ const (
 
 	// insertJobColumns are the columns of the jobs table InsertJob fills.
 	insertJobColumns = `id, user_id, trigger_kind, trigger_ref, goal, state, attempt, runs, not_before, checkpoint, error, created_at, updated_at, ended_at`
-	jobColumns       = `id, user_id, trigger_kind, trigger_ref, goal, state, attempt, runs, not_before, checkpoint, error, created_at, updated_at, ended_at, ` + partialColumns
+	jobColumns       = `jobs.id, jobs.user_id, trigger_kind, trigger_ref, goal, state, attempt, runs, not_before, checkpoint, error, jobs.created_at, updated_at, ended_at,
+		s.skill, s.tools, s.origin, c.skill, ` + partialColumns
+
+	// jobFrom joins a job's skill (job_skills, decodeSkill) and the user's
+	// choice (skill_choices, store.Job.Choice), each by primary key and NULL
+	// without a row. Queries over it name jobs.id, jobs.user_id and
+	// jobs.created_at.
+	jobFrom = ` FROM jobs LEFT JOIN job_skills s ON s.job_id = jobs.id LEFT JOIN skill_choices c ON c.job_id = jobs.id`
+	// skillName is the job's skill name ('' without one) over jobFrom.
+	skillName = `COALESCE(s.skill, '')`
 
 	// partialColumns read the job's store.JobPartial from job_partials (by
 	// primary key; zero values without a row) in a query over jobs
@@ -61,13 +70,17 @@ func scanJob(row scanner) (store.Job, error) {
 	var j store.Job
 	var state, checkpoint string
 	var notBefore, created, updated, ended int64
+	var skill, tools, origin sql.NullString
 	pdest, pset := partialDest(&j.JobPartial)
 	err := row.Scan(append([]any{&j.ID, &j.UserID, &j.TriggerKind, &j.TriggerRef, &j.Goal, &state, &j.Attempt, &j.Runs,
-		&notBefore, &checkpoint, &j.Error, &created, &updated, &ended}, pdest...)...)
+		&notBefore, &checkpoint, &j.Error, &created, &updated, &ended, &skill, &tools, &origin, &j.Choice}, pdest...)...)
 	if err != nil {
 		return store.Job{}, err
 	}
 	pset()
+	if j.JobSkill, err = decodeSkill(skill, tools, origin); err != nil {
+		return store.Job{}, err
+	}
 	j.State = store.JobState(state)
 	j.Checkpoint = json.RawMessage(checkpoint)
 	j.NotBefore, j.CreatedAt, j.UpdatedAt, j.EndedAt = fromMS(notBefore), fromMS(created), fromMS(updated), endedAt(ended)
@@ -82,6 +95,13 @@ func (t *tx) InsertJob(j store.Job) (store.Job, error) {
 	case len(j.Checkpoint) > 0 && !json.Valid(j.Checkpoint):
 		return store.Job{}, store.Invalid("the checkpoint is not valid JSON")
 	}
+	if err := store.ValidateJobSkill(j.JobSkill); err != nil {
+		return store.Job{}, err
+	}
+	if j.Choice != nil && (j.TriggerKind != store.TriggerChat || j.TriggerRef == "" || *j.Choice != j.Skill || (j.Restricted() && j.Origin != store.SkillExplicit)) {
+		return store.Job{}, store.Invalid("only a chat job of a conversation records the user's explicit choice")
+	}
+	j.JobSkill = store.NormalJobSkill(j.JobSkill)
 	now := t.now()
 	if j.ID == "" {
 		j.ID = store.NewID()
@@ -106,13 +126,23 @@ func (t *tx) InsertJob(j store.Job) (store.Job, error) {
 	case err != nil:
 		return store.Job{}, fmt.Errorf("sqlite: insert job: %w", err)
 	}
+	if err := t.insertSkill(j.UserID, j.ID, j.JobSkill); err != nil {
+		return store.Job{}, err
+	}
+	if j.Choice != nil {
+		if _, err := t.q.ExecContext(t.ctx,
+			`INSERT INTO skill_choices(job_id, user_id, conversation_id, skill, created_at) VALUES(?,?,?,?,?)`,
+			j.ID, j.UserID, j.TriggerRef, *j.Choice, ms(j.CreatedAt)); err != nil {
+			return store.Job{}, fmt.Errorf("sqlite: insert skill choice: %w", err)
+		}
+	}
 	return j, nil
 }
 
 // GetJob implements store.Tx.
 func (t *tx) GetJob(userID, jobID string) (store.Job, error) {
 	j, err := scanJob(t.q.QueryRowContext(t.ctx,
-		`SELECT `+jobColumns+` FROM jobs WHERE id = ? AND user_id = ?`, jobID, userID))
+		`SELECT `+jobColumns+jobFrom+` WHERE jobs.id = ? AND jobs.user_id = ?`, jobID, userID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.Job{}, store.ErrNotFound
 	}
@@ -125,8 +155,8 @@ func (t *tx) GetJobStatus(userID, jobID string) (store.JobStatus, error) {
 	var state string
 	var created, updated int64
 	pdest, pset := partialDest(&js.JobPartial)
-	err := t.q.QueryRowContext(t.ctx, `SELECT state, error, created_at, updated_at, `+partialColumns+` FROM jobs WHERE id = ? AND user_id = ?`, jobID, userID).
-		Scan(append([]any{&state, &js.Error, &created, &updated}, pdest...)...)
+	err := t.q.QueryRowContext(t.ctx, `SELECT state, error, jobs.created_at, updated_at, `+skillName+`, c.skill, `+partialColumns+jobFrom+` WHERE jobs.id = ? AND jobs.user_id = ?`, jobID, userID).
+		Scan(append([]any{&state, &js.Error, &created, &updated, &js.Skill, &js.Choice}, pdest...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.JobStatus{}, store.ErrNotFound
 	}
@@ -152,8 +182,8 @@ func (t *tx) JobStatuses(userID string, ids []string) (map[string]store.JobStatu
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := t.q.QueryContext(t.ctx, `SELECT id, state, error, created_at, updated_at, `+partialColumns+` FROM jobs
-		WHERE user_id = ? AND id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
+	rows, err := t.q.QueryContext(t.ctx, `SELECT jobs.id, state, error, jobs.created_at, updated_at, `+skillName+`, c.skill, `+partialColumns+jobFrom+`
+		WHERE jobs.user_id = ? AND jobs.id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: job statuses: %w", err)
 	}
@@ -163,7 +193,7 @@ func (t *tx) JobStatuses(userID string, ids []string) (map[string]store.JobStatu
 		var id, state string
 		var created, updated int64
 		pdest, pset := partialDest(&js.JobPartial)
-		if err := rows.Scan(append([]any{&id, &state, &js.Error, &created, &updated}, pdest...)...); err != nil {
+		if err := rows.Scan(append([]any{&id, &state, &js.Error, &created, &updated, &js.Skill, &js.Choice}, pdest...)...); err != nil {
 			return nil, err
 		}
 		pset()
@@ -200,7 +230,7 @@ func jobListQuery(userID string, f store.JobFilter) (string, []any, error) {
 	if limit > maxJobLimit {
 		limit = maxJobLimit
 	}
-	query := ` FROM jobs WHERE user_id = ?`
+	query := jobFrom + ` WHERE jobs.user_id = ?`
 	args := []any{userID}
 	if len(f.States) > 0 {
 		marks := make([]string, len(f.States))
@@ -210,11 +240,11 @@ func jobListQuery(userID string, f store.JobFilter) (string, []any, error) {
 		}
 		query += ` AND state IN (` + strings.Join(marks, ",") + `)`
 	}
-	cond, cargs, err := keysetBefore("created_at", f.Before)
+	cond, cargs, err := keysetBefore("jobs.created_at", f.Before)
 	if err != nil {
 		return "", nil, err
 	}
-	query += cond + ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	query += cond + ` ORDER BY jobs.created_at DESC, jobs.id DESC LIMIT ?`
 	args = append(append(args, cargs...), limit)
 	return query, args, nil
 }
@@ -247,7 +277,7 @@ func (t *tx) ListJobs(userID string, f store.JobFilter) ([]store.Job, error) {
 // selecting the checkpoint keeps it out of Go memory, but SQLite still
 // reads its overflow pages from disk for the columns stored after it in the
 // row.
-const jobSummaryColumns = `id, user_id, trigger_kind, trigger_ref, goal, state, attempt, runs, not_before, error, created_at, updated_at, ended_at, ` + partialColumns + `,
+const jobSummaryColumns = `jobs.id, jobs.user_id, trigger_kind, trigger_ref, goal, state, attempt, runs, not_before, error, jobs.created_at, updated_at, ended_at, ` + skillName + `, c.skill, ` + partialColumns + `,
 	(SELECT COUNT(*) FROM job_steps s WHERE s.job_id = jobs.id),
 	(SELECT COALESCE(SUM(s.tokens_in), 0) FROM job_steps s WHERE s.job_id = jobs.id),
 	(SELECT COALESCE(SUM(s.tokens_out), 0) FROM job_steps s WHERE s.job_id = jobs.id)`
@@ -296,7 +326,7 @@ func (t *tx) ListJobSummaries(userID string, f store.JobFilter) ([]store.JobSumm
 		var notBefore, created, updated, ended int64
 		pdest, pset := partialDest(&j.JobPartial)
 		dest := append([]any{&j.ID, &j.UserID, &j.TriggerKind, &j.TriggerRef, &j.Goal, &state, &j.Attempt, &j.Runs,
-			&notBefore, &j.Error, &created, &updated, &ended}, pdest...)
+			&notBefore, &j.Error, &created, &updated, &ended, &j.Skill, &j.Choice}, pdest...)
 		if err := rows.Scan(append(dest, &j.StepCount, &j.TokensIn, &j.TokensOut)...); err != nil {
 			return nil, err
 		}

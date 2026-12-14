@@ -80,8 +80,32 @@ type Tx interface {
 	ListTokenLabels(userID string) ([]TokenLabel, error)
 
 	// InsertJob adds a queued job (attempt 0). NotBefore defaults to Now() and
-	// Checkpoint to {}. ErrNotFound if the user does not exist.
+	// Checkpoint to {}. Its JobSkill must pass ValidateJobSkill (ErrInvalid)
+	// and is stored with the tools sorted; a job with a Choice must be a chat job
+	// with a conversation and the chosen skill as its JobSkill (origin SkillExplicit), or
+	// none for "" (ErrInvalid). ErrNotFound if the user does not exist.
 	InsertJob(j Job) (Job, error)
+	// GetJobSkill returns the job's skill, allowed tools and origin (zero:
+	// every tool), or ErrNotFound. It is a primary-key lookup that never
+	// reads the job's checkpoint (the gate calls it for every tool call).
+	GetJobSkill(userID, jobID string) (JobSkill, error)
+	// NarrowJobSkill records the model's choice of a skill (origin
+	// SkillModel) for the running job: its skill becomes skill and its tools
+	// the intersection of tools and the stored tools (tools itself when the
+	// job had no skill), so the set never grows, and returns the result. If
+	// the job already runs the user's own (explicit) choice of the same
+	// skill and nothing would change, it stays explicit. The arguments must
+	// pass ValidateJobSkill (ErrInvalid). Fenced like SaveCheckpoint.
+	NarrowJobSkill(userID, jobID, skill string, tools []string, fence int64) (JobSkill, error)
+	// LastSkillChoice returns the user's newest explicit choice in the
+	// conversation (a job's Choice; "" for a lone "/") and whether
+	// there is one. The model's switches never count. Another user's
+	// conversation has none.
+	LastSkillChoice(userID, conversationID string) (skill string, ok bool, err error)
+	// SkillChoiceAsOf is LastSkillChoice among the choices created at or
+	// before at (a job's creation: the runner fixes a job's binding with it,
+	// so a later choice never changes a job already queued or running).
+	SkillChoiceAsOf(userID, conversationID string, at time.Time) (skill string, ok bool, err error)
 	// GetJob returns the user's job, or ErrNotFound.
 	GetJob(userID, jobID string) (Job, error)
 	// GetJobStatus returns the user's job's state and creation and update

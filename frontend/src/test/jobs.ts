@@ -26,6 +26,7 @@ export const jobOf = (id: string, over: Partial<Job> = {}): Job => {
     tokens_out: 0,
     partial: '',
     partial_state: '',
+    skill: '', skill_explicit: null,
     ...over
   }
   if (!('ended_at' in over) && ENDED.includes(j.state)) j.ended_at = j.updated_at

@@ -5,7 +5,7 @@ import MessageBubble from './MessageBubble.vue'
 import { answer, messageOf, userMessage } from '../../test/chat'
 import type { MessageJob } from '../../api/types'
 
-const job = (state: string, error = ''): MessageJob => ({ id: 'j1', state, error, partial: '', partial_state: '' })
+const job = (state: string, error = ''): MessageJob => ({ id: 'j1', state, error, partial: '', partial_state: '', skill: '', skill_explicit: null })
 
 const mountBubble = (props: Record<string, unknown>) => mount(MessageBubble, { props: props as never })
 

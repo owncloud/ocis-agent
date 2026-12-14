@@ -456,6 +456,14 @@ export const useChatStore = defineStore('ocis-agent-chat', () => {
       }
     }
     if (e.status === 404) return { ...base, message: t('This conversation no longer exists.') }
+    if (e.code === 'skill_not_applicable') {
+      return {
+        ...base,
+        message: t(
+          'This skill does not fit the files and folders of this conversation. Send the message without the skill, or start a conversation about other items.'
+        )
+      }
+    }
     return { ...base, message: describe(s, e) }
   }
 

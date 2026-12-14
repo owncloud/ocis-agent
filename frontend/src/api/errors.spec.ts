@@ -47,6 +47,8 @@ describe('describeError', () => {
       'budget_exhausted',
       'too_many_pending',
       'not_enrolled',
+      'skill_not_applicable',
+      'bad_context',
       'credentials_invalid',
       'proactive_disabled',
       'kill_switch',
