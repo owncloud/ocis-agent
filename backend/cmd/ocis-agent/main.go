@@ -22,6 +22,7 @@ import (
 
 	"github.com/owncloud/ocis-agent/backend/internal/app"
 	"github.com/owncloud/ocis-agent/backend/internal/config"
+	"github.com/owncloud/ocis-agent/backend/internal/doctext"
 	"github.com/owncloud/ocis-agent/backend/internal/store/sqlite"
 )
 
@@ -29,6 +30,15 @@ import (
 var stdout, stderr io.Writer = os.Stdout, os.Stderr
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == doctext.WorkerCommand {
+		// internal: one document extraction in a child process (not part of
+		// the command line; started by doctext.Extract)
+		os.Exit(doctext.WorkerMain(os.Stdin, os.Stdout))
+	}
+	// Not dumpable on Linux: a document worker (same uid) cannot read this
+	// process's memory or environment. The workers are this binary again.
+	doctext.Protect()
+	doctext.UseOwnBinary()
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "ocis-agent:", err)
 		os.Exit(1)

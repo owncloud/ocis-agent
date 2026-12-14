@@ -310,3 +310,15 @@ func TestFenceLinear(t *testing.T) {
 		}
 	}
 }
+
+// A converted document is cut below the block limit, so the model sees its
+// beginning and the truncation marker instead of "[block omitted]".
+func TestAConvertedDocumentFitsOneRenderedBlock(t *testing.T) {
+	if tools.MaxDocumentBytes > maxBlockBytes {
+		t.Fatalf("tools.MaxDocumentBytes %d > maxBlockBytes %d", tools.MaxDocumentBytes, maxBlockBytes)
+	}
+	text, truncated := RenderResult("files.read_text", "done", tools.Result{Summary: "s", Blocks: []tools.Block{{Source: "file", Path: "/a.pdf", Content: strings.Repeat("x", tools.MaxDocumentBytes)}}}, "")
+	if len(truncated) != 0 || strings.Contains(text, "omitted") {
+		t.Fatalf("truncated = %v", truncated)
+	}
+}

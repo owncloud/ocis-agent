@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/owncloud/ocis-agent/backend/internal/doctext"
 	"github.com/owncloud/ocis-agent/backend/internal/ocisclient"
 )
 
@@ -173,13 +174,67 @@ func (statTool) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 
 // --- files.read_text ---
 
+// MaxDocumentBytes caps the Markdown of one converted document. The runner
+// omits a block over 64 KiB from the model's view, so a longer conversion
+// would cost read budget and show nothing; cut below that, it ends in a
+// truncation marker instead.
+const MaxDocumentBytes = 60 << 10
+
+// MinDocumentBudget is the read budget a file with a document's name needs:
+// below it the file is not downloaded (a conversion would buy nothing).
+const MinDocumentBudget = 4 << 10
+
+// MinConversionCharge is what every conversion costs at least (capped by
+// the remaining budget), and MaxConversions caps the conversions of a job
+// per claim (budgets are fresh per claim; a job has at most MaxRuns
+// claims): a worker process is not free even for a short document.
+const (
+	MinConversionCharge = 16 << 10
+	MaxConversions      = 50
+)
+
+// FailedDocumentCharge is what a failed conversion costs at least (capped by
+// the remaining budget): a timeout costs exactly this, an unreadable
+// document its size if that is more. MaxFailedDocuments failed conversions
+// end the document reads of a job, so small hostile files cannot keep the
+// worker slots busy for minutes.
+const (
+	FailedDocumentCharge = 64 << 10
+	MaxFailedDocuments   = 20
+)
+
+const (
+	tooManyFailures    = "too many documents could not be read in this job; no more are converted"
+	tooManyConversions = "this job has converted as many documents as it may; no more are converted"
+)
+
+// normETag returns an ETag without a weak marker and quotes, so the forms
+// PROPFIND and GET send compare equal.
+func normETag(e string) string {
+	return strings.Trim(strings.TrimPrefix(e, "W/"), `"`)
+}
+
+// extractDocument converts a document (a variable for tests), and
+// beforeGet runs before the download (tests only). Production code only
+// reads them, so concurrent jobs do not race; tests set them while no
+// Execute runs, and no test in this package runs in parallel (t.Parallel):
+// keep it that way, or inject them through Env.
+var (
+	extractDocument = doctext.Extract
+	beforeGet       func()
+)
+
+const readTextDesc = "Read a file of the personal space. Text and Markdown files come as they are; " +
+	"PDF, DOCX, XLSX, PPTX, ODT, ODS and ODP files as Markdown converted from the document " +
+	"(#, | and * are structure, not file text; PDF pages start with <!-- page n -->). Binary and very large files: metadata only."
+
 type readText struct{ base }
 
 // NewReadText returns files.read_text.
 func NewReadText() Tool {
 	return readText{base{
 		name:   "files.read_text",
-		desc:   "Read a text file of the personal space. Binary and very large files return only their metadata.",
+		desc:   readTextDesc,
 		schema: schemaPath, risk: RiskRead,
 	}}
 }
@@ -198,6 +253,11 @@ func (readText) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 	if err != nil {
 		return Result{}, err
 	}
+	if env.Reads == nil {
+		// a nil budget is no cap at all, so the per-job conversion and
+		// failure caps would be off too: the runner always sets one
+		return Result{}, refuse("files.read_text has no read budget in this job")
+	}
 	st, err := env.Files.Stat(ctx, env.Creds, env.DriveID, p)
 	if err != nil {
 		return Result{}, mapErr(err, p)
@@ -209,15 +269,46 @@ func (readText) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 	if st.Size > limit {
 		return metadataResult(fmt.Sprintf("the file is %d bytes, larger than the read limit of %d; metadata only", st.Size, limit), st), nil
 	}
-	if st.Size > env.Reads.Remaining() {
+	// Nothing is downloaded that the budget could not pay for: a file larger
+	// than what is left, or one with a document's name below
+	// MinDocumentBudget, is refused first.
+	docName := doctext.DocumentName(p)
+	// (an empty file costs nothing and is read even with no budget left)
+	if left := env.Reads.Remaining(); st.Size > 0 && (st.Size > left || docName && left < MinDocumentBudget) {
 		return Result{}, refuse("the job's read budget is used up")
 	}
-	data, _, err := env.Files.Get(ctx, env.Creds, env.DriveID, p, limit)
+	convert := docName
+	if e := normETag(st.ETag); docName && e != "" {
+		if verdict, ok := env.Reads.verdict(p + "\x00" + e); ok {
+			if errors.Is(verdict, doctext.ErrUnreadable) {
+				return Result{}, refuse("%s", verdict.Error())
+			}
+			convert = false // not a document: text or binary
+		}
+	}
+	if beforeGet != nil {
+		beforeGet()
+	}
+	data, etag, err := env.Files.Get(ctx, env.Creds, env.DriveID, p, limit)
 	if errors.Is(err, ocisclient.ErrTooLarge) { // it grew since the stat
 		return metadataResult(fmt.Sprintf("the file is larger than the read limit of %d; metadata only", limit), st), nil
 	}
 	if err != nil {
 		return Result{}, mapErr(err, p)
+	}
+	if int64(len(data)) > env.Reads.Remaining() { // it grew since the stat
+		return Result{}, refuse("the job's read budget is used up")
+	}
+	if normETag(etag) != normETag(st.ETag) {
+		// another version than the stat's: the stat's verdict says nothing
+		// about it (readDocument checks the download's own)
+		convert = docName
+	}
+	if convert && doctext.Candidate(p, data) {
+		res, err := readDocument(ctx, env, p, normETag(etag), data, limit)
+		if !errors.Is(err, doctext.ErrNotDocument) {
+			return res, err
+		}
 	}
 	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {
 		return metadataResult("binary file, metadata only", st), nil
@@ -228,5 +319,110 @@ func (readText) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 	return Result{
 		Summary: fmt.Sprintf("read %d bytes", len(data)),
 		Blocks:  []Block{{Source: "file", Path: p, SHA256: sha256Hex(data), Content: string(data)}},
+	}, nil
+}
+
+// readDocument converts a PDF or office document to Markdown, cut at the
+// read limit, the job's remaining read budget and MaxDocumentBytes. The
+// Markdown is untrusted like any file content; the refusals are fixed texts.
+// An unreadable document is charged its size (at least
+// FailedDocumentCharge) and remembered for the downloaded version (etag);
+// a timeout says nothing about the file, so it is charged
+// FailedDocumentCharge and not remembered. ErrNotDocument passes through
+// (and is remembered): the caller treats the file as text or binary.
+func readDocument(ctx context.Context, env Env, p, etag string, data []byte, limit int64) (Result, error) {
+	key := p + "\x00" + etag
+	if verdict, ok := env.Reads.verdict(key); ok && etag != "" {
+		if errors.Is(verdict, doctext.ErrNotDocument) {
+			return Result{}, verdict
+		}
+		// the version the download returned was judged before (the stat
+		// named another): refused, and the download is charged like every
+		// refusal after it
+		env.Reads.Charge(int64(len(data)))
+		return Result{}, refuse("%s", verdict.Error())
+	}
+	// a refusal here comes after the download (only the content tells a
+	// document from text with a document's name), so it is charged the
+	// file's size: no download is free
+	if env.Reads.failures() >= MaxFailedDocuments {
+		env.Reads.Charge(int64(len(data)))
+		return Result{}, refuse(tooManyFailures)
+	}
+	left := env.Reads.Remaining()
+	if left < MinDocumentBudget {
+		env.Reads.Charge(int64(len(data)))
+		return Result{}, refuse("the job's read budget is used up")
+	}
+	if !env.Reads.startConversion(MaxConversions) {
+		env.Reads.Charge(int64(len(data)))
+		return Result{}, refuse(tooManyConversions)
+	}
+	out := min(limit, left, MaxDocumentBytes)
+	doc, err := extractDocument(ctx, p, data, doctext.Options{MaxOutput: int(out), Owner: env.UserID})
+	switch {
+	case errors.Is(err, doctext.ErrKilled):
+		// killed with the file (the OOM killer): nothing is known about
+		// the file, so it is not remembered, but the work was done and
+		// the download is charged, at least MinConversionCharge
+		env.Reads.Charge(max(int64(len(data)), MinConversionCharge))
+		return Result{}, refuse("%s", doctext.ErrUnavailable.Error())
+	case errors.Is(err, doctext.ErrUnavailable):
+		// no worker could start: not counted and not remembered, but the
+		// download is charged like every refusal after it
+		env.Reads.endConversion()
+		env.Reads.Charge(int64(len(data)))
+		return Result{}, refuse("%s", doctext.ErrUnavailable.Error())
+	case errors.Is(err, doctext.ErrUnreadable):
+		env.Reads.fail(max(int64(len(data)), FailedDocumentCharge))
+		if etag != "" {
+			env.Reads.remember(key, doctext.ErrUnreadable)
+		}
+		return Result{}, refuse("%s", doctext.ErrUnreadable.Error())
+	case errors.Is(err, doctext.ErrTimeout):
+		env.Reads.fail(FailedDocumentCharge)
+		return Result{}, refuse("%s", doctext.ErrTimeout.Error())
+	case errors.Is(err, doctext.ErrNotDocument):
+		// deliberately charged before the caller's Take of the text: a
+		// worker ran, which costs MinConversionCharge whatever comes of
+		// the file, and the text (or binary answer) is then charged or
+		// refused on its own, as for any other file
+		env.Reads.Charge(MinConversionCharge)
+		if etag != "" {
+			env.Reads.remember(key, doctext.ErrNotDocument)
+		}
+		return Result{}, err
+	case errors.Is(err, doctext.ErrInterrupted):
+		// the request ended after the worker had the file: the work was
+		// done, so the conversion counts and costs its minimum
+		env.Reads.Charge(MinConversionCharge)
+		return Result{}, fmt.Errorf("tools: read a document: %w", err)
+	case err != nil: // the context ended before the worker had the file
+		env.Reads.endConversion()
+		env.Reads.Charge(int64(len(data)))
+		return Result{}, fmt.Errorf("tools: read a document: %w", err)
+	}
+	if err := env.Reads.Take(int64(len(doc.Markdown))); err != nil {
+		return Result{}, refuse("the job's read budget is used up")
+	}
+	env.Reads.Charge(MinConversionCharge - int64(len(doc.Markdown)))
+	summary := fmt.Sprintf("%s document converted to Markdown: %d bytes from a file of %d bytes", doc.Format, len(doc.Markdown), len(data))
+	if doc.Truncated {
+		// the fixed limits first: they would cut it with any budget
+		switch out {
+		case MaxDocumentBytes:
+			summary += fmt.Sprintf(", truncated at the per-document limit of %d bytes", MaxDocumentBytes)
+		case limit:
+			summary += fmt.Sprintf(", truncated at the read limit of %d bytes", limit)
+		default:
+			summary += ", truncated at the job's read budget"
+		}
+	}
+	if doc.NoTextLayer {
+		summary += "; the PDF has little or no text layer (maybe scanned)"
+	}
+	return Result{
+		Summary: summary,
+		Blocks:  []Block{{Source: "file", Path: p, SHA256: sha256Hex([]byte(doc.Markdown)), Content: doc.Markdown}},
 	}, nil
 }

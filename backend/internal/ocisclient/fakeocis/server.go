@@ -94,6 +94,9 @@ type Server struct {
 	closing   chan struct{}
 	maxPut    int64
 	postproc  int // GETs answered 425 after each upload
+	// getETag rewrites the ETag a GET sends (fault injection: another form
+	// than PROPFIND's, such as a weak one)
+	getETag func(string) string
 	// reprop: the end of an upload's postprocessing moves the ETag of the
 	// file's folders a second time, repropDelay after the 425 window ends
 	reprop      bool
@@ -272,6 +275,15 @@ func (s *Server) SetMaxPut(n int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maxPut = n
+}
+
+// SetGetETagForm makes GET send the ETag rewritten by form (nil: as
+// PROPFIND sends it), to test clients against servers that send an ETag in
+// another form (weak, unquoted) in the two places.
+func (s *Server) SetGetETagForm(form func(string) string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.getETag = form
 }
 
 // SetPostprocessing makes the next n GETs of a file answer 425 Too Early
@@ -563,7 +575,11 @@ func (s *Server) dav(w http.ResponseWriter, r *http.Request, a *account) {
 			}
 			w.WriteHeader(http.StatusTooEarly)
 		default:
-			w.Header().Set("ETag", n.etag)
+			etag := n.etag
+			if s.getETag != nil {
+				etag = s.getETag(etag)
+			}
+			w.Header().Set("ETag", etag)
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write(n.data)
 		}
