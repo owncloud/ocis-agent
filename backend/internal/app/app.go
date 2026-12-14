@@ -208,7 +208,7 @@ func Build(ctx context.Context, cfg config.Config, st store.Store, opts Options)
 		// chosen and models.available is empty
 		a.apiStop = make(chan struct{})
 		if a.api, err = api.NewServer(api.Deps{
-			Store: st, Validator: a.validator, Auth: a.auth, Gate: a.gate, Queue: waker, Memory: a.memory,
+			Store: st, Validator: a.validator, Auth: a.auth, Gate: a.gate, Queue: waker, Memory: a.memory, Files: a.client,
 			Catalog: cfg.LLM.Catalog,
 			Cfg: api.Settings{
 				AllowedOrigin: cfg.AllowedOrigin, KillSwitchEnv: cfg.Agent.KillSwitch,

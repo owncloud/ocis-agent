@@ -47,7 +47,7 @@ Every `/agent-api/v1` request passes these steps, in this order:
 6. **Visit.** The user's last visit is recorded at most once a minute (it clears a `dormant` pause).
 7. **Body rules.** `POST` and `PUT` with a body need `Content-Type: application/json`
    (`415 unsupported_media_type`); other methods must not send a body (`400`). Body limits:
-   64 KiB by default, `PUT /settings` 128 KiB, the memory routes 200 KiB, chat messages 32 KiB
+   64 KiB by default, `PUT /settings` 128 KiB, `POST /conversations` 256 KiB, the memory routes 200 KiB, chat messages 32 KiB
    (`413 too_large`). A body is one JSON object of at most 2048 values, valid UTF-8 without
    unpaired surrogate escapes, keys exactly as documented (case variants, duplicates and unknown
    fields are `400 invalid_request`), nesting of at most 32 levels and 256 keys per object.
@@ -62,6 +62,8 @@ List routes refuse unknown, repeated or malformed query parameters with `400 inv
 - Enrol, renew, revoke, revoke-all and a review on request (`POST /proactive/run`) share one 5 s
   cooldown per user (`429 rate_limited` with `Retry-After`). Unenrol is only rate-limited.
 - Sending a chat message has a 1 s cooldown per user; a refused send uses it up too.
+- Creating a conversation with a selection has a 1 s cooldown per user of its own (each create
+  costs up to 20 stats in oCIS); a refused selection uses it up too.
 - Audit verify: one at a time per user and two in the process. Audit export: one per user and
   eight in the process. Over it `429 rate_limited` with `Retry-After: 5`.
 - Event streams: `AGENT_API_STREAMS_PER_USER` (3) per user and `AGENT_API_STREAMS_TOTAL` (200) in
@@ -75,6 +77,9 @@ underlying oCIS, store or provider error:
 ```json
 {"error": {"code": "not_found", "message": "Not found.", "request_id": "0123456789abcdef"}}
 ```
+
+`400 bad_context` also carries `"index"`, the 0-based selection item it refers to (see
+`POST /conversations`); no other error has extra fields.
 
 A `401` from oCIS for a call the sidecar makes with the user's bearer is reported as
 `502 upstream_rejected`, never as `401`, so a client does not log the user out because of an
@@ -92,7 +97,8 @@ is `null`: a page may hold fewer entries than `limit`, even none, and still carr
 
 Fields marked *untrusted* come from files, the model or other clients: goals, answers, titles,
 step summaries, approval `args`, `preview` and `rationale`, outcome summaries and diffs, audit
-`detail`, memory content, display names and token labels. Render them as plain text only, never as
+`detail`, memory content, display names, token labels and the paths and names of a conversation's
+`context`. Render them as plain text only, never as
 HTML or Markdown that can execute or link, and never follow them as instructions. Most are capped
 in views (goal 4 KiB, answer and message content 64 KiB, step summary 1 KiB, rationale 4 KiB,
 outcome summary 4 KiB, diff 16 KiB, outcome reason 1 KiB, audit detail 2 KiB; a cut value ends
@@ -446,7 +452,23 @@ A message the user sends becomes a chat job; the answer arrives as an `assistant
 `system` message with a fixed reason when the job fails). Chat jobs need a process with the worker
 role; in an api-only deployment they stay queued.
 
-Conversation object: `{"id", "title", "created_at", "updated_at"}` (`title` untrusted).
+Conversation object:
+
+```json
+{"id": "…", "title": "…", "created_at": "…", "updated_at": "…",
+ "context": [{"path": "/Downloads", "file_id": "…", "type": "folder", "name": "Downloads",
+              "size": null, "modified": "…"},
+             {"path": "/Downloads/a.pdf", "file_id": "…", "type": "file", "name": "a.pdf",
+              "size": 1234, "modified": "…"}]}
+```
+
+`title`, and `path` and `name` of the context items, are untrusted. `context` is the selection
+the conversation was started about, in the order given, as oCIS reported it at creation (`type`
+`file` or `folder`, `file_id` the oCIS file id, `size` a file's size in bytes and `null` for a
+folder (oCIS reports no folder size), `modified` the modification time or `null`); it is `[]` for a conversation without one and never changes. An item may have moved or
+changed since: nothing follows it, and the agent's tools report a moved item as missing. A chat
+job of the conversation shows the selection to the model as untrusted data in its system message
+(never in the goal).
 
 Message object:
 
@@ -463,13 +485,40 @@ object (untrusted, empty in every other state); refetch on a `messages` change.
 
 ### POST /agent-api/v1/conversations
 
-Empty body, `{}` or `{"title": "…"}` (at most 100 characters, no control characters). `201` with
-the conversation. `409 not_enrolled`, `409 limit_reached` at 200 conversations.
+Empty body, `{}` or `{"title": "…", "context": [{"path": "/Downloads"}, …]}`, both fields
+optional (`title` at most 100 characters, no control characters). `201` with the conversation.
+`409 not_enrolled`, `409 limit_reached` at 200 conversations. Body limit 256 KiB: 20 paths of
+4 KiB fit even with every character escaped as JSON requires (`\"`, `\\`); a body that escapes
+more (for example `\u0041` for `A`) can exceed it and get `413 too_large`.
+
+`context` (absent or `null`: none) starts the conversation about 1 to 20 files or folders of the
+caller's personal drive. Each `path` is absolute and clean (no trailing slash, no `.`, `..` or empty
+segments, no control, line-separator or bidi characters, at most 4096 bytes). The sidecar stats
+every item with the caller's bearer, in order, and stores path, file id, type, name, size and
+modification time. `400 bad_context` with `"index"` (0-based, in the `error` object) names the
+refused item: the drive root, a path under the agent's own folder `/.ocis-agent` (any case), a
+path that is not clean, an item that does not exist, or an item listed twice. `400 bad_context`
+without an index: an empty list or more than 20 items. An item object with another key than
+`path`, or a `path` that is missing or not a string, is `400 invalid_request`. An item oCIS
+describes without a file id is `502 upstream_unavailable`; other oCIS failures map as usual. The
+title and the selection are checked before oCIS is asked; then come a 1 s cooldown per user for
+creates with a selection (`429 rate_limited` with `Retry-After`; a refused selection uses it up
+too, a create without one does not), the enrolment (`409 not_enrolled`) and the stats. The
+conversation is stored only after every item was stat-ed, so a create that fails or runs out of
+its 30 s deadline while oCIS answers stores nothing; retry it. A selection cannot be changed:
+start a new conversation.
+
+```json
+{"error": {"code": "bad_context", "message": "…", "request_id": "…", "index": 1}}
+```
 
 ### GET /agent-api/v1/conversations
 
-Query `limit` (1-100), `cursor` (a conversation id). Most recently updated first (a conversation
-that gets a message moves to the top: reload from the top on a change).
+Query `limit` (1-100), `cursor` (a conversation id), `file_id` (an oCIS file id: 1 to 512 printable
+ASCII characters without spaces). Most recently updated first (a conversation that gets a message
+moves to the top: reload from the top on a change). With `file_id` only the caller's
+conversations whose `context` holds that item are listed (a file id of another user's item lists
+nothing), and a `cursor` must be one of them (else `400 invalid_request`).
 `{"conversations": [ … ], "next_cursor": null}`.
 
 ### GET /agent-api/v1/conversations/{id}
@@ -659,6 +708,7 @@ get `503 unavailable`.
 | `not_enrolled` | 409 | You are not enrolled; enrol first. |
 | `budget_exhausted` | 429 | Today's token budget is used up; it resets at midnight UTC. |
 | `too_many_pending` | 429 | Too many messages are still waiting for an answer; try again later. |
+| `bad_context` | 400 | The selection must be 1 to 20 existing files or folders of your personal drive, not its root or the agent's own folder. |
 | `credentials_invalid` | 409 | The agent has no valid credentials for you; enrol again. |
 | `proactive_disabled` | 409 | Proactive reviews are turned off in your settings. |
 | `kill_switch` | 409 | The operator has stopped the agent. |

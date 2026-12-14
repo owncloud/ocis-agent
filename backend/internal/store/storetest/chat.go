@@ -3,6 +3,7 @@ package storetest
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -131,7 +132,7 @@ func runConversations(t *testing.T, f Factory) {
 		clk.Advance(time.Second)
 		err := st.InTx(bg(), func(tx store.Tx) error {
 			got, err := tx.GetConversation("u1", c.ID)
-			if err != nil || got != c {
+			if err != nil || !reflect.DeepEqual(got, c) {
 				return fmt.Errorf("get = %+v %v", got, err)
 			}
 			if _, err := tx.GetConversation("u2", c.ID); !errors.Is(err, store.ErrNotFound) {

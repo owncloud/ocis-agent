@@ -31,7 +31,7 @@ func TestAPIDocErrorStatuses(t *testing.T) {
 		errTooLarge, errBadJSON, errMediaType, errNotFound, errPreconditionRequired, errPreconditionFailed,
 		errAlreadyExists, errNotText, errFileTooLarge, errNotEnrolled, errTooManyPending, errBudgetExhausted,
 		errStaleArguments, errAlreadyDecided, errExpired, errNotAcknowledgeable, errDailyChatJobs, errStopping,
-		errBadQuery, errCredentialsPaused,
+		errBadQuery, errCredentialsPaused, errBadContext, errUpstreamMalformed,
 	} {
 		add(e.code, e.status)
 	}

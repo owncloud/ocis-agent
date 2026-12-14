@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,7 @@ func TestDevStack(t *testing.T) {
 	t.Run("audit verify and export", func(t *testing.T) { scenarioAudit(t, h) })
 	t.Run("memory edit and conflict", func(t *testing.T) { scenarioMemory(t, h) })
 	t.Run("versions and trash restore, fake vs real", func(t *testing.T) { scenarioRestoreFakeVsReal(t, h) })
+	t.Run("conversation about a selection", func(t *testing.T) { scenarioSelection(t, h) })
 
 	if errs := h.llm.errors(); len(errs) > 0 {
 		t.Errorf("the fake model got requests it could not answer: %v", errs)
@@ -603,5 +605,62 @@ func scenarioMemory(t *testing.T, h *harness) {
 	st, body, err := h.dav(http.MethodGet, "/.ocis-agent/memory/"+name, nil, nil)
 	if err != nil || st != http.StatusOK || string(body) != "second\n" {
 		t.Fatalf("the note in oCIS: %d %q %v", st, body, err)
+	}
+}
+
+// A conversation about a file: the sidecar stats it in oCIS (a real file id),
+// refuses a missing and a reserved item, finds the conversation by file id
+// and shows the selection to the model in the system message.
+func scenarioSelection(t *testing.T, h *harness) {
+	h.enrol(t)
+	m := marker()
+	file := "/ocis-agent-it-" + strings.Trim(m, "[]") + ".txt"
+	h.track(file)
+	if st, _, err := h.dav(http.MethodPut, file, []byte("selected"), nil); err != nil || st/100 != 2 {
+		t.Fatalf("put %s: %d %v", file, st, err)
+	}
+	t.Cleanup(func() { h.davDelete(t, file) })
+
+	for _, bad := range []string{file + ".missing", "/.ocis-agent"} {
+		r := h.callRetry(t, http.MethodPost, "/conversations", map[string]any{"context": []map[string]string{{"path": file}, {"path": bad}}})
+		if r.status != http.StatusBadRequest || r.errorCode() != "bad_context" || !strings.Contains(string(r.body), `"index":1`) {
+			t.Fatalf("context with %s = %s", bad, r)
+		}
+	}
+	var c struct {
+		ID      string `json:"id"`
+		Context []struct {
+			Path   string `json:"path"`
+			FileID string `json:"file_id"`
+			Type   string `json:"type"`
+			Name   string `json:"name"`
+			Size   int64  `json:"size"`
+		} `json:"context"`
+	}
+	h.expect(t, http.StatusCreated, http.MethodPost, "/conversations", map[string]any{"context": []map[string]string{{"path": file}}}, &c)
+	t.Cleanup(func() { h.call(t, http.MethodDelete, "/conversations/"+c.ID, nil, nil) })
+	if len(c.Context) != 1 || c.Context[0].Path != file || c.Context[0].FileID == "" || c.Context[0].Type != "file" ||
+		c.Context[0].Name != file[1:] || c.Context[0].Size != int64(len("selected")) {
+		t.Fatalf("context = %+v", c.Context)
+	}
+	var page struct {
+		Conversations []struct {
+			ID string `json:"id"`
+		} `json:"conversations"`
+	}
+	h.expect(t, http.StatusOK, http.MethodGet, "/conversations?file_id="+url.QueryEscape(c.Context[0].FileID), nil, &page)
+	if len(page.Conversations) != 1 || page.Conversations[0].ID != c.ID {
+		t.Fatalf("by file id = %+v", page.Conversations)
+	}
+
+	h.llm.on(m, answer("A selected file."))
+	sent := h.send(t, c.ID, "Summarize this "+m)
+	h.waitJob(t, sent.Job.ID, "succeeded")
+	reqs := h.llm.requests(m)
+	if len(reqs) == 0 || len(reqs[0].Messages) == 0 || reqs[0].Messages[0].Role != "system" {
+		t.Fatalf("model requests: %+v", reqs)
+	}
+	if sys := reqs[0].Messages[0].text(); !strings.Contains(sys, `<data source="selection"`) || !strings.Contains(sys, `"path":"`+file+`"`) {
+		t.Fatalf("system message lacks the selection:\n%s", sys)
 	}
 }

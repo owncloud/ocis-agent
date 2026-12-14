@@ -38,6 +38,7 @@ var errorMessages = map[string]string{
 	"not_enrolled":           "You are not enrolled; enrol first.",
 	"budget_exhausted":       "Today's token budget is used up; it resets at midnight UTC.",
 	"too_many_pending":       "Too many messages are still waiting for an answer; try again later.",
+	"bad_context":            "The selection must be 1 to 20 existing files or folders of your personal drive, not its root or the agent's own folder.",
 	"credentials_invalid":    "The agent has no valid credentials for you; enrol again.",
 	"proactive_disabled":     "Proactive reviews are turned off in your settings.",
 	"kill_switch":            "The operator has stopped the agent.",
@@ -91,6 +92,16 @@ var (
 	errTooManyPending  = newAPIError(http.StatusTooManyRequests, "too_many_pending")
 	errBudgetExhausted = newAPIError(http.StatusTooManyRequests, "budget_exhausted")
 )
+
+// errBadContext refuses the selection of a new conversation.
+var errBadContext = newAPIError(http.StatusBadRequest, "bad_context")
+
+// contextError is errBadContext for one item of the selection: the response
+// carries its index (0-based).
+type contextError struct{ index int }
+
+func (e *contextError) Error() string { return "api: bad_context" }
+func (e *contextError) Unwrap() error { return errBadContext }
 
 // retryAfter is an error whose response carries Retry-After (whole seconds,
 // at least 1). The handler sets the header (retryAfterHeader) before
@@ -197,11 +208,19 @@ type errorFields struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	RequestID string `json:"request_id,omitempty"`
+	// Index is the 0-based item a bad_context refers to, if one.
+	Index *int `json:"index,omitempty"`
 }
 
 // writeError writes the JSON error document. Callers pass the fixed message
 // of the code (errorMessages). A 401 carries WWW-Authenticate: Bearer.
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	writeErrorFields(w, r, status, errorFields{Code: code, Message: message})
+}
+
+// writeErrorFields is writeError with all fields of the error document.
+func writeErrorFields(w http.ResponseWriter, r *http.Request, status int, f errorFields) {
+	code := f.Code
 	ri := infoFrom(r.Context())
 	if ri != nil {
 		ri.category = code
@@ -209,7 +228,7 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	if status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
-	doc := errorDoc{Error: errorFields{Code: code, Message: message}}
+	doc := errorDoc{Error: f}
 	if ri != nil {
 		doc.Error.RequestID = ri.id
 	}

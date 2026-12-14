@@ -326,10 +326,22 @@ type auditExportView struct {
 // untrusted, capped at maxAnswerView per message.
 
 type conversationView struct {
-	ID        string  `json:"id"`
-	Title     string  `json:"title"` // untrusted
-	CreatedAt *string `json:"created_at"`
-	UpdatedAt *string `json:"updated_at"`
+	ID        string            `json:"id"`
+	Title     string            `json:"title"` // untrusted
+	CreatedAt *string           `json:"created_at"`
+	UpdatedAt *string           `json:"updated_at"`
+	Context   []contextItemView `json:"context"` // never null: [] without a selection
+}
+
+// contextItemView is one selected item, as oCIS reported it when the
+// conversation was created. Path and name are untrusted.
+type contextItemView struct {
+	Path     string  `json:"path"`
+	FileID   string  `json:"file_id"`
+	Type     string  `json:"type"`
+	Name     string  `json:"name"`
+	Size     *int64  `json:"size"` // null for a folder, which has no size
+	Modified *string `json:"modified"`
 }
 
 type messageView struct {

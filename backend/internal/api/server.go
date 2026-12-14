@@ -66,7 +66,14 @@ type MemoryService interface {
 	Limits() memory.Limits
 }
 
+// FileStater stats a path of a drive (ocisclient.Client). The API uses it
+// only with the request's own bearer on the caller's personal drive.
+type FileStater interface {
+	Stat(ctx context.Context, cr ocisclient.Creds, drive, p string) (ocisclient.Entry, error)
+}
+
 var (
+	_ FileStater     = (*ocisclient.Client)(nil)
 	_ MemoryService  = (*memory.Service)(nil)
 	_ TokenValidator = (*auth.Validator)(nil)
 	_ Credentials    = (*auth.Service)(nil)
@@ -97,6 +104,7 @@ type Deps struct {
 	Gate      Decider
 	Queue     Waker
 	Memory    MemoryService // the memory routes answer 503 unavailable without it
+	Files     FileStater    // a conversation with a selection answers 503 unavailable without it
 	Catalog   llm.Catalog   // may be empty when no LLM is configured
 	Cfg       Settings
 	Log       *slog.Logger     // default: discard
@@ -142,6 +150,7 @@ type Server struct {
 	exportPageDeadline time.Duration
 	actions            *cooldown    // enrol, renew, revoke, revoke-all, proactive run per user
 	messages           *cooldown    // sent chat messages per user
+	selections         *cooldown    // conversations created with a selection per user
 	streams            *streamSlots // open event streams
 	// eventTimers makes the timers of a stream and eventWriteDeadline is the
 	// write deadline of each frame; fields for tests
@@ -200,13 +209,14 @@ func NewServer(d Deps) (*Server, error) {
 		d.Now = time.Now
 	}
 	s := &Server{
-		d:        d,
-		mux:      http.NewServeMux(),
-		authFail: newLimiter(d.Cfg.RatePerSecond*ipRateFactor, d.Cfg.Burst*ipBurstFactor, maxLimiterKeys, d.Now),
-		userLm:   newLimiter(d.Cfg.RatePerSecond, d.Cfg.Burst, maxLimiterKeys, d.Now),
-		seen:     newSeenThrottle(seenEvery, maxLimiterKeys, d.Now),
-		actions:  newCooldown(actionCooldown, maxLimiterKeys, d.Now),
-		messages: newCooldown(messageCooldown, maxLimiterKeys, d.Now),
+		d:          d,
+		mux:        http.NewServeMux(),
+		authFail:   newLimiter(d.Cfg.RatePerSecond*ipRateFactor, d.Cfg.Burst*ipBurstFactor, maxLimiterKeys, d.Now),
+		userLm:     newLimiter(d.Cfg.RatePerSecond, d.Cfg.Burst, maxLimiterKeys, d.Now),
+		seen:       newSeenThrottle(seenEvery, maxLimiterKeys, d.Now),
+		actions:    newCooldown(actionCooldown, maxLimiterKeys, d.Now),
+		messages:   newCooldown(messageCooldown, maxLimiterKeys, d.Now),
+		selections: newCooldown(selectionCooldown, maxLimiterKeys, d.Now),
 
 		streams:            newStreamSlots(d.Cfg.StreamsPerUser, d.Cfg.StreamsTotal),
 		eventsPoll:         pollInterval(d.EventsPollForTest),
@@ -254,7 +264,7 @@ func (s *Server) routes() {
 	s.handle("PUT /agent-api/v1/memory/{name}", s.putMemory, withMaxBody(memoryMaxBody))
 	s.handle("PUT /agent-api/v1/memory/notes/{slug}", s.putMemory, withMaxBody(memoryMaxBody))
 	s.handle("POST /agent-api/v1/memory", s.createMemory, withMaxBody(memoryMaxBody))
-	s.handle("POST /agent-api/v1/conversations", s.createConversation)
+	s.handle("POST /agent-api/v1/conversations", s.createConversation, withMaxBody(conversationMaxBody))
 	s.handle("GET /agent-api/v1/conversations", s.listConversations)
 	s.handle("GET /agent-api/v1/conversations/{id}", s.getConversation)
 	s.handle("PUT /agent-api/v1/conversations/{id}", s.renameConversation)
