@@ -379,29 +379,7 @@ func (h *harness) startSidecar(bin, dataDir string) error {
 	if err != nil {
 		return err
 	}
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + os.Getenv("HOME"),
-		"TMPDIR=" + os.TempDir(),
-		"AGENT_OCIS_URL=" + h.base,
-		"AGENT_ALLOWED_ORIGIN=" + h.base,
-		"AGENT_INSECURE=true",
-		"AGENT_MASTER_KEY=" + h.key,
-		"AGENT_DATA_DIR=" + dataDir,
-		"AGENT_HTTP_ADDR=" + apiAddr,
-		"AGENT_DEBUG_ADDR=" + debugAddr,
-		"AGENT_ROLES=api,worker",
-		"AGENT_LLM_BASE_URL=" + h.llm.BaseURL(),
-		"AGENT_LLM_MODEL=fake-model",
-		"AGENT_LLM_TIMEOUT=10s",
-		"AGENT_WORKERS=2",
-		"AGENT_LEASE_TTL=30s",
-		"AGENT_SHUTDOWN_DRAIN=5s",
-		"AGENT_TOKEN_SWEEP_INTERVAL=1m",
-		"AGENT_API_RATE=50",
-		"AGENT_API_BURST=200",
-		"AGENT_LOG_LEVEL=debug",
-	}
+	env := sidecarEnv(h.base, h.key, dataDir, apiAddr, debugAddr, h.llm.BaseURL())
 	cmd := exec.Command(bin)
 	cmd.Env = env
 	logs := &lockedBuffer{}
