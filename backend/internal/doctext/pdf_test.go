@@ -236,3 +236,49 @@ func TestPDFTextWithoutAFontIsDropped(t *testing.T) {
 		t.Fatalf("%q %v", doc.Markdown, err)
 	}
 }
+
+func buildScannedPDFPages(n int) []byte {
+	kids := make([]string, n)
+	objs := []string{"<< /Type /Catalog /Pages 2 0 R >>", ""}
+	for i := range n {
+		page := 3 + 2*i
+		kids[i] = fmt.Sprintf("%d 0 R", page)
+		objs = append(objs,
+			fmt.Sprintf("<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>", page+1),
+			pdfStream("", "q 612 0 0 792 0 0 cm Q"))
+	}
+	objs[1] = fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), n)
+	return pdfOf("", objs...)
+}
+
+// Pages is the number of pages found, so that text recognition can be
+// limited to them.
+func TestPDFReportsItsPageCount(t *testing.T) {
+	doc, err := extract(bg, FormatPDF, buildScannedPDF(t), Options{MaxOutput: 1 << 20}, defaultLimits())
+	if err != nil || doc.Pages != 1 {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+	doc, err = extract(bg, FormatPDF, buildScannedPDFPages(3), Options{MaxOutput: 1 << 20}, defaultLimits())
+	if err != nil || doc.Pages != 3 || !doc.NoTextLayer {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+	// through the worker process too
+	doc, err = Extract(bg, "/scan.pdf", buildScannedPDFPages(3), Options{})
+	if err != nil || doc.Pages != 3 || !doc.NoTextLayer {
+		t.Fatalf("worker doc = %+v, %v", doc, err)
+	}
+}
+
+// A page walk cut at the page cap reports that more pages exist.
+func TestPDFReportsMorePagesThanItWalked(t *testing.T) {
+	lim := defaultLimits()
+	lim.maxPages = 2
+	doc, err := extract(bg, FormatPDF, buildScannedPDFPages(3), Options{MaxOutput: 1 << 20}, lim)
+	if err != nil || doc.Pages != 2 || !doc.PagesMore {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+	doc, err = extract(bg, FormatPDF, buildScannedPDFPages(2), Options{MaxOutput: 1 << 20}, lim)
+	if err != nil || doc.Pages != 2 || doc.PagesMore {
+		t.Fatalf("doc = %+v, %v", doc, err)
+	}
+}

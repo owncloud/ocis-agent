@@ -83,6 +83,7 @@ func convertPDF(r *run, data []byte) {
 	if len(pages) == 0 {
 		fail()
 	}
+	r.pages, r.more = len(pages), more
 	if runes < minRunesPerPage*len(out) {
 		r.noText = true
 		r.w.block(noTextNote)

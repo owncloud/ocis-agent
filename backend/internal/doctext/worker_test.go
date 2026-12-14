@@ -512,3 +512,17 @@ func TestAnEndedRequestSaysWhetherTheWorkerRan(t *testing.T) {
 	}
 	assertGone(t)
 }
+
+func TestWorkerOutputPageCountIsChecked(t *testing.T) {
+	if d, err := parseWorkerOutput([]byte("PDF 0 1 7 0\ntext"), 100); err != nil || d.Pages != 7 || !d.NoTextLayer || d.PagesMore {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if d, err := parseWorkerOutput([]byte("PDF 0 1 7 1\ntext"), 100); err != nil || !d.PagesMore {
+		t.Fatalf("%+v %v", d, err)
+	}
+	for _, bad := range []string{"PDF 0 1 7\ntext", "PDF 0 1 -1 0\ntext", "PDF 0 1 x 0\ntext", "PDF 0 1 999999 0\ntext", "PDF 0 1 7 2\ntext"} {
+		if _, err := parseWorkerOutput([]byte(bad), 100); !errors.Is(err, ErrUnreadable) {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}

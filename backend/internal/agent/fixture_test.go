@@ -266,6 +266,7 @@ type fixture struct {
 	dbPath   string
 	calls    *toolCounter
 	pastJob  string // the job of the last user message added by addMessage
+	ocr      *tools.OCR
 }
 
 // newFixture builds a runner's world: a SQLite store and the gate on the
@@ -326,7 +327,7 @@ func (f *fixture) deps() Deps {
 	return Deps{
 		Store: f.st, Queue: f.q, Provider: f.provider, Catalog: f.catalog, Registry: f.reg,
 		Gate: f.gate, Executor: f.ex,
-		Env:   EnvBuilder{Creds: f.creds, Store: f.st, Files: f.client, Memory: f.mem},
+		Env:   EnvBuilder{Creds: f.creds, Store: f.st, Files: f.client, Memory: f.mem, OCR: f.ocr},
 		Creds: f.creds, Cfg: f.cfg,
 	}
 }

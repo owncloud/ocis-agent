@@ -11,6 +11,7 @@ browser ── https ──> reverse proxy (TLS) ──┬── /agent-api/  �
                                            └── everything else ──> oCIS (incl. /agent/ UI routes)
 ocis-agent ── https ──> oCIS public APIs (Graph, WebDAV, auth-app, notifications SSE)
 ocis-agent ── https ──> model endpoint (OpenAI-compatible chat completions)
+ocis-agent ── https ──> OCR endpoint (optional, off by default; scanned PDFs only)
 ```
 
 - **oCIS** serves oCIS Web and the agent's web extension (`web-app-agent`), which adds the agent's
@@ -230,10 +231,19 @@ All variables are optional unless marked required. Durations use Go syntax (`90s
 | `AGENT_LLM_IDLE_TIMEOUT` | `60s` | With streaming, how long a model call may receive nothing (not a single byte, the wait for the response headers included) before it fails as an outage (5s to 10m, shorter than `AGENT_LLM_TIMEOUT`). The wait for the first byte covers loading the model and reading the prompt, so raise it for a large local model with long prompts. |
 | `AGENT_LLM_REASONING_EFFORT` | not sent | `none`, `low`, `medium` or `high`, sent as `reasoning_effort`. |
 | `AGENT_LLM_MAX_TOKENS` | `4096` | Output token limit per model call (64 to 100000). |
+| `AGENT_OCR_BASE_URL` | none (off) | The text recognition endpoint for PDFs without a text layer, with the shape of Mistral's `POST /v1/ocr`, for example `https://api.mistral.ai/v1` (the sidecar posts to `<base>/ocr`). https, or http only for a loopback host. Required by the other `AGENT_OCR_*` variables; see [Text recognition (OCR)](#text-recognition-ocr). |
+| `AGENT_OCR_MODEL` | none | The OCR model id, for example `mistral-ocr-latest`; required with `AGENT_OCR_BASE_URL`. |
+| `AGENT_OCR_API_KEY` | none | The OCR endpoint's key. Required unless the host is loopback. Printable ASCII without spaces. |
+| `AGENT_OCR_API_KEY_FILE` | none | A file holding the OCR key; exclusive with `AGENT_OCR_API_KEY`. |
+| `AGENT_OCR_ALLOWED_HOSTS` | the base URL's host | Comma-separated egress allow-list for the OCR client; must contain the base URL's host. |
+| `AGENT_OCR_TIMEOUT` | `60s` | Bound of one OCR call, reading the answer included (5s to 10m). |
+| `AGENT_OCR_MAX_PAGES` | `20` | Pages recognised per file: only the first ones are sent for recognition (1 to 50). Fewer are asked for when the kept text could not hold them (see [Text recognition (OCR)](#text-recognition-ocr)). |
+| `AGENT_OCR_MAX_BYTES` | `2097152` | The largest file sent, in bytes (65536 to 52428800). `files.read_text` reads at most 2 MiB per file anyway. |
+| `AGENT_OCR_JOB_PAGES` | `100`, at least `AGENT_OCR_MAX_PAGES` | Pages recognised per job and claim (1 to 1000, not below `AGENT_OCR_MAX_PAGES`). |
 
 A value outside its range stops the start with an error that names the variable. Errors never
-contain the master key or the model key; an unreadable `AGENT_LLM_API_KEY_FILE` is reported with the
-operating system's error, which includes the file's path.
+contain the master key, the model key or the OCR key; an unreadable `AGENT_LLM_API_KEY_FILE` or
+`AGENT_OCR_API_KEY_FILE` is reported with the operating system's error, which includes the file's path.
 
 ## Model setup
 
@@ -309,6 +319,50 @@ Plain http and no key are allowed only because the host is loopback. Notes:
   faster with `low` or `none`; leave it unset for endpoints that reject the parameter.
 - **Answers cut off.** A response that hits `AGENT_LLM_MAX_TOKENS` is never acted on; the job
   fails with "cut off before it was complete". Raise the limit if that happens often.
+
+## Text recognition (OCR)
+
+`files.read_text` converts PDFs to Markdown in the sidecar. A scanned PDF has no text layer, so
+the conversion finds little or no text and the model is told so. With `AGENT_OCR_BASE_URL` set,
+such a PDF (and only such a PDF: text PDFs and office documents are never sent) is sent to that
+endpoint instead, and the Markdown it returns becomes the file's content for the model.
+
+- **The file leaves the sidecar to a second endpoint.** The whole PDF goes to the OCR endpoint
+  you configure, as a base64 `data:application/pdf` URI in a `document_url` chunk, with the
+  0-based `pages` to read and `include_image_base64: false`. The file name, the user and the job
+  are not sent. Choose an endpoint you trust with users' documents, as you do for the model
+  endpoint; it may be another provider than the model.
+- **The API.** The client follows Mistral's documented OCR API
+  (<https://docs.mistral.ai/api/endpoint/ocr>, `POST /v1/ocr`; base64 PDFs as in
+  <https://docs.mistral.ai/capabilities/document_ai/basic_ocr/>): it reads `pages[].index`,
+  `pages[].markdown` and `usage_info.pages_processed` and ignores the rest. Mistral documents at
+  most 50 MB and 1,000 pages per document. Another endpoint must accept the same request and
+  answer the same way. Redirects are not followed, and errors are reported without the answer's
+  body.
+- **Untrusted output.** The recognised Markdown is file data like extracted text: it is given to
+  the model inside the same fenced block, with the same escaping, under a fixed note that it was
+  recognised by OCR. It never becomes an instruction, and the approval gate is unchanged.
+- **Limits and cost.** OCR services bill per page, not in model tokens, so OCR does not count
+  against the users' daily token budgets. What bounds it: only PDFs without a text layer, at most
+  `AGENT_OCR_MAX_PAGES` pages per file (the first ones) and `AGENT_OCR_JOB_PAGES` per job and claim
+  (a job has at most `AGENT_MAX_RUNS` claims), files up to `AGENT_OCR_MAX_BYTES` (and the 2 MiB
+  read limit), and at most two OCR calls in flight in the process. The model sees at most 60 KiB
+  of one document, so no more pages are asked for than that text can hold at an estimated 3 KiB
+  of Markdown per page (about 19 pages for a whole document, fewer when the job's read budget is
+  nearly used up); pages left out are marked as not recognised, so a long scan is not billed for
+  text that would be thrown away. The pages asked for count against the job even when the call
+  fails, as an endpoint may bill it; after an answer, only the pages it reports as processed
+  (`usage_info.pages_processed`) count. The recognised text is cut at the per-document limit and
+  charged to the job's read budget like converted text (at least 16 KiB). The answer may be at most
+  8 MiB (it also carries layout data). The tool result's summary, kept in the job's steps, names the
+  pages that came back. For an exact bill, use the OCR provider's usage report.
+- **Failures.** An unavailable endpoint (a timeout, a transport error, 408, 429, 5xx) gives "text
+  recognition is not available right now", any other failure "text recognition failed"; in both
+  cases, when an answer has no pages ("text recognition returned no text") and when a limit leaves
+  no pages, the model gets the converted (nearly empty) text with the note that the PDF has no text
+  layer. A failed call logs a warning with the user id and a fixed category (`auth`, `rejected`,
+  `malformed`, `too_large`, `unavailable`, `other`), never the answer, so a wrong key shows up as
+  `auth`.
 
 ## Data, backup and restore
 
@@ -397,7 +451,8 @@ one, delete `backend/bin/data` (development data only) before starting a newer b
 ## Security checklist
 
 - TLS everywhere: browser to proxy, sidecar to oCIS (`AGENT_OCIS_URL` with https;
-  `AGENT_INSECURE` only for development) and sidecar to the model (https unless loopback).
+  `AGENT_INSECURE` only for development) and sidecar to the model and the OCR endpoint (https
+  unless loopback).
 - Bind the sidecar's ports to loopback or a private network; never publish the debug port 9301.
 - `AGENT_ALLOWED_ORIGIN` must be the oCIS origin users load (it defaults to `AGENT_OCIS_URL`); serve
   `/agent-api/` on that same origin, never cross-origin.
@@ -408,6 +463,8 @@ one, delete `backend/bin/data` (development data only) before starting a newer b
   agent's label prefix, and the incident revoke deletes all of a user's app tokens.
 - Keep dormancy on (`AGENT_DORMANCY_DAYS`): users who stop visiting get a paused agent.
 - Keep `AGENT_USER_DAILY_TOKENS` at a level you are willing to pay per user and day.
+- Enable OCR (`AGENT_OCR_BASE_URL`) only with an endpoint you trust with users' scanned PDFs: whole
+  files go there.
 - Keep the master key and the database backups apart, both readable only by the service user.
 - Every destructive or outward action needs the user's approval, enforced by the sidecar from its
   database; no setting turns that off.

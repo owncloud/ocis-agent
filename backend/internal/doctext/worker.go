@@ -271,18 +271,22 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return c.b.Write(p)
 }
 
-// parseWorkerOutput reads "<format> <truncated> <notext>\n<markdown>".
+// parseWorkerOutput reads "<format> <truncated> <notext> <pages> <more>\n<markdown>".
 func parseWorkerOutput(b []byte, maxOutput int) (Doc, error) {
 	head, md, ok := bytes.Cut(b, []byte("\n"))
 	fields := strings.Fields(string(head))
-	if !ok || len(fields) != 3 || len(md) > maxOutput || !utf8.Valid(md) {
+	if !ok || len(fields) != 5 || len(md) > maxOutput || !utf8.Valid(md) {
+		return Doc{}, ErrUnreadable
+	}
+	pages, err := strconv.Atoi(fields[3])
+	if err != nil || pages < 0 || pages > defaultLimits().maxPages || (fields[4] != "0" && fields[4] != "1") {
 		return Doc{}, ErrUnreadable
 	}
 	f := Format(fields[0])
 	if converters[f] == nil {
 		return Doc{}, ErrUnreadable
 	}
-	return Doc{Format: f, Markdown: string(md), Truncated: fields[1] == "1", NoTextLayer: fields[2] == "1"}, nil
+	return Doc{Format: f, Markdown: string(md), Truncated: fields[1] == "1", NoTextLayer: fields[2] == "1", Pages: pages, PagesMore: fields[4] == "1"}, nil
 }
 
 // WorkerMain is the worker process: it sets its resource limits, reads the
@@ -326,7 +330,7 @@ func WorkerMain(stdin io.Reader, stdout io.Writer) int {
 		}
 		return "0"
 	}
-	if _, err := fmt.Fprintf(stdout, "%s %s %s\n%s", doc.Format, flag(doc.Truncated), flag(doc.NoTextLayer), doc.Markdown); err != nil {
+	if _, err := fmt.Fprintf(stdout, "%s %s %s %d %s\n%s", doc.Format, flag(doc.Truncated), flag(doc.NoTextLayer), doc.Pages, flag(doc.PagesMore), doc.Markdown); err != nil {
 		return exitUnreadable
 	}
 	return exitOK

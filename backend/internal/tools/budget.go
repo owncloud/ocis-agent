@@ -21,6 +21,8 @@ type ReadBudget struct {
 	failed   int
 	// converted counts conversions started
 	converted int
+	// ocrPages counts the pages sent to text recognition
+	ocrPages int
 }
 
 // maxVerdicts caps the remembered verdicts of one job.

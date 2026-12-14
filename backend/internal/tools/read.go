@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -402,27 +403,66 @@ func readDocument(ctx context.Context, env Env, p, etag string, data []byte, lim
 		env.Reads.Charge(int64(len(data)))
 		return Result{}, fmt.Errorf("tools: read a document: %w", err)
 	}
-	if err := env.Reads.Take(int64(len(doc.Markdown))); err != nil {
-		return Result{}, refuse("the job's read budget is used up")
-	}
-	env.Reads.Charge(MinConversionCharge - int64(len(doc.Markdown)))
-	summary := fmt.Sprintf("%s document converted to Markdown: %d bytes from a file of %d bytes", doc.Format, len(doc.Markdown), len(data))
-	if doc.Truncated {
-		// the fixed limits first: they would cut it with any budget
-		switch out {
-		case MaxDocumentBytes:
-			summary += fmt.Sprintf(", truncated at the per-document limit of %d bytes", MaxDocumentBytes)
-		case limit:
-			summary += fmt.Sprintf(", truncated at the read limit of %d bytes", limit)
-		default:
-			summary += ", truncated at the job's read budget"
+	if doc.NoTextLayer && doc.Format == doctext.FormatPDF && env.OCR != nil {
+		rec, err := env.OCR.recognise(ctx, env.UserID, env.Reads, data, doc.Pages, doc.PagesMore, int(out))
+		if err != nil {
+			// the conversion was done: it costs its minimum
+			env.Reads.Charge(MinConversionCharge)
+			return Result{}, err
 		}
+		if rec.note == "" {
+			return documentResult(env, p, rec.markdown,
+				fmt.Sprintf("PDF document without a text layer, text recognised by OCR: %d bytes from %d of %s page(s) of a file of %d bytes",
+					len(rec.markdown), rec.pages, pageCount(doc), len(data))+rec.limit+truncNote(rec.truncated, out, limit))
+		}
+		return documentResult(env, p, doc.Markdown,
+			docSummary(doc, len(data), out, limit)+"; the PDF has little or no text layer (maybe scanned); "+rec.note)
 	}
+	summary := docSummary(doc, len(data), out, limit)
 	if doc.NoTextLayer {
 		summary += "; the PDF has little or no text layer (maybe scanned)"
 	}
+	return documentResult(env, p, doc.Markdown, summary)
+}
+
+// pageCount is a PDF's page count for a summary.
+func pageCount(doc doctext.Doc) string {
+	if doc.PagesMore {
+		return strconv.Itoa(doc.Pages) + " or more"
+	}
+	return strconv.Itoa(doc.Pages)
+}
+
+// docSummary describes a converted document; the fixed limits are named
+// first, since they would cut it with any budget.
+func docSummary(doc doctext.Doc, size int, out, limit int64) string {
+	return fmt.Sprintf("%s document converted to Markdown: %d bytes from a file of %d bytes", doc.Format, len(doc.Markdown), size) +
+		truncNote(doc.Truncated, out, limit)
+}
+
+func truncNote(truncated bool, out, limit int64) string {
+	if !truncated {
+		return ""
+	}
+	switch out {
+	case MaxDocumentBytes:
+		return fmt.Sprintf(", truncated at the per-document limit of %d bytes", MaxDocumentBytes)
+	case limit:
+		return fmt.Sprintf(", truncated at the read limit of %d bytes", limit)
+	default:
+		return ", truncated at the job's read budget"
+	}
+}
+
+// documentResult charges the Markdown against the read budget (at least
+// MinConversionCharge in all) and returns it as the file's block.
+func documentResult(env Env, p, md, summary string) (Result, error) {
+	if err := env.Reads.Take(int64(len(md))); err != nil {
+		return Result{}, refuse("the job's read budget is used up")
+	}
+	env.Reads.Charge(MinConversionCharge - int64(len(md)))
 	return Result{
 		Summary: summary,
-		Blocks:  []Block{{Source: "file", Path: p, SHA256: sha256Hex([]byte(doc.Markdown)), Content: doc.Markdown}},
+		Blocks:  []Block{{Source: "file", Path: p, SHA256: sha256Hex([]byte(md)), Content: md}},
 	}, nil
 }

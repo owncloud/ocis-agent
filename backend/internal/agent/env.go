@@ -30,6 +30,9 @@ type EnvBuilder struct {
 	Store  store.Store
 	Files  *ocisclient.Client
 	Memory *memory.Service
+	// OCR is the operator's text recognition for PDFs without a text
+	// layer, shared by every job; nil means off.
+	OCR *tools.OCR
 }
 
 func (b EnvBuilder) complete() bool {
@@ -71,6 +74,7 @@ func (b EnvBuilder) Env(ctx context.Context, userID string) (tools.Env, error) {
 		Reads:        tools.NewReadBudget(tools.DefaultJobReadBytes),
 		MemoryWrites: memory.NewBudget(memory.DefaultLimits().MaxJobBytes),
 		WatchFolders: watch,
+		OCR:          b.OCR,
 	}, nil
 }
 

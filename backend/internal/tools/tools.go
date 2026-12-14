@@ -84,6 +84,10 @@ type Env struct {
 	// lists only these (arguments can only narrow them).
 	WatchFolders []string
 	Limits       Limits
+	// OCR recognises the text of PDFs without a text layer; nil (the
+	// default) means off. The file then leaves the sidecar to the
+	// operator's OCR endpoint.
+	OCR *OCR
 }
 
 func (e Env) limits() Limits { return e.Limits.withDefaults() }
