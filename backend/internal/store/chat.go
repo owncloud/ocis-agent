@@ -1,6 +1,7 @@
 package store
 
 import (
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,6 +31,145 @@ type Conversation struct {
 	Title     string
 	CreatedAt time.Time
 	UpdatedAt time.Time // moves with every message and rename
+	// Context is the selection the conversation was started about, in the
+	// order given (none for a plain chat). It is set by InsertConversation
+	// and never changes: a new selection is a new conversation. Paths and
+	// names are untrusted.
+	Context []ContextItem
+}
+
+// Context item types.
+const (
+	ItemFile   = "file"
+	ItemFolder = "folder"
+)
+
+// Context limits enforced by the store.
+const (
+	MaxContextItems     = 20
+	MaxContextPathBytes = 4096
+	MaxFileIDBytes      = 512
+)
+
+// ContextItem is one selected file or folder of the user's personal drive,
+// as oCIS reported it when the conversation was created. An item may have
+// moved or changed since; nothing follows it.
+type ContextItem struct {
+	Path    string    // absolute, clean, never the root (untrusted)
+	FileID  string    // oc:fileid
+	Type    string    // ItemFile or ItemFolder
+	Name    string    // the last path segment (untrusted)
+	Size    int64     // bytes of a file; always 0 for a folder, which has no size (oCIS reports none)
+	ModTime time.Time // zero: none reported
+}
+
+// Selection counts a conversation's context by type. It is what a skill's
+// accepted item type and item bounds are checked against.
+type Selection struct {
+	Files   int
+	Folders int
+}
+
+// SelectionOf counts items by type.
+func SelectionOf(items []ContextItem) Selection {
+	var s Selection
+	for _, it := range items {
+		switch it.Type {
+		case ItemFile:
+			s.Files++
+		case ItemFolder:
+			s.Folders++
+		}
+	}
+	return s
+}
+
+// Selection is SelectionOf the conversation's context.
+func (c Conversation) Selection() Selection { return SelectionOf(c.Context) }
+
+// Items is the number of selected items (0: no selection).
+func (s Selection) Items() int { return s.Files + s.Folders }
+
+// Only reports a non-empty selection of nothing but items of type typ
+// (ItemFile or ItemFolder).
+func (s Selection) Only(typ string) bool {
+	switch typ {
+	case ItemFile:
+		return s.Files > 0 && s.Folders == 0
+	case ItemFolder:
+		return s.Folders > 0 && s.Files == 0
+	}
+	return false
+}
+
+// ValidateContextPath reports whether p can be a context item's path: valid
+// UTF-8 of at most MaxContextPathBytes, absolute, clean (no ".", ".." or
+// empty segments, no trailing slash), not the root, and free of control,
+// line separator and bidirectional-control characters.
+func ValidateContextPath(p string) error {
+	switch {
+	case p == "" || p[0] != '/':
+		return Invalid("a context path must be absolute")
+	case len(p) > MaxContextPathBytes:
+		return Invalid("a context path is longer than %d bytes", MaxContextPathBytes)
+	case !utf8.ValidString(p):
+		return Invalid("a context path is not valid UTF-8")
+	case p == "/":
+		return Invalid("the drive root cannot be a context item")
+	case path.Clean(p) != p:
+		return Invalid("a context path must be clean")
+	case strings.IndexFunc(p, isControlRune) >= 0:
+		return Invalid("a context path contains a control character")
+	}
+	return nil
+}
+
+// ValidateFileID reports whether id can be a file id: 1..MaxFileIDBytes
+// printable ASCII characters without spaces.
+func ValidateFileID(id string) error {
+	if id == "" || len(id) > MaxFileIDBytes {
+		return Invalid("a file id needs 1 to %d bytes", MaxFileIDBytes)
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] <= 0x20 || id[i] >= 0x7f {
+			return Invalid("a file id must be printable ASCII without spaces")
+		}
+	}
+	return nil
+}
+
+// ValidateContext checks a conversation's context: none, or 1 to
+// MaxContextItems items, each with a valid path (ValidateContextPath) and
+// file id (ValidateFileID), type ItemFile or ItemFolder, the path's last
+// segment as name, a size >= 0 (0 for a folder), and no file id or path
+// twice.
+func ValidateContext(items []ContextItem) error {
+	if len(items) > MaxContextItems {
+		return Invalid("a conversation holds at most %d context items", MaxContextItems)
+	}
+	ids, paths := map[string]bool{}, map[string]bool{}
+	for i, it := range items {
+		if err := ValidateContextPath(it.Path); err != nil {
+			return err
+		}
+		if err := ValidateFileID(it.FileID); err != nil {
+			return err
+		}
+		switch {
+		case it.Type != ItemFile && it.Type != ItemFolder:
+			return Invalid("context item %d has an unknown type", i)
+		case it.Name != path.Base(it.Path):
+			return Invalid("context item %d: the name is not the last path segment", i)
+		case it.Size < 0:
+			return Invalid("context item %d has a negative size", i)
+		case it.Type == ItemFolder && it.Size != 0:
+			return Invalid("context item %d: a folder has no size", i)
+		case ids[it.FileID] || paths[it.Path]:
+			return Invalid("context item %d is listed twice", i)
+		}
+		ids[it.FileID], paths[it.Path] = true, true
+	}
+	return nil
 }
 
 // Message is one turn of a conversation. JobID, if set, is the job that
@@ -48,6 +188,9 @@ type Message struct {
 // updated_at DESC, id DESC.
 type ConversationFilter struct {
 	Limit int // <= 0 means 50; the maximum is 200
+	// FileID, if set, keeps only the conversations whose context holds an
+	// item with this file id.
+	FileID string
 	// Before keeps only the conversations strictly after this key in the
 	// list order (UpdatedAt and ID of the last one of the previous page).
 	Before *PageKey

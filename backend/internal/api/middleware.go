@@ -400,7 +400,13 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, ocisclient.ErrTooEarly) && w.Header().Get("Retry-After") == "" {
 		w.Header().Set("Retry-After", strconv.Itoa(tooEarlyRetryAfter))
 	}
-	writeError(w, r, status, code, msg)
+	f := errorFields{Code: code, Message: msg}
+	var ce *contextError
+	if errors.As(err, &ce) {
+		i := ce.index
+		f.Index = &i
+	}
+	writeErrorFields(w, r, status, f)
 }
 
 // tooEarlyRetryAfter is the Retry-After (seconds) of a file oCIS still

@@ -31,9 +31,13 @@ func (r *Runner) turn(ctx context.Context, claim store.Claim, env tools.Env, cp 
 	if err != nil {
 		return true, err
 	}
+	sel, err := r.selection(ctx, claim.Job)
+	if err != nil {
+		return true, err
+	}
 	req := llm.CompletionRequest{
 		Model:     r.d.Catalog.Resolve(pol.Models[store.ModelTaskFor(claim.Job.TriggerKind)]),
-		Messages:  append([]llm.Message{{Role: llm.RoleSystem, Content: SystemPrompt(r.cfg.Now()) + excerpt}}, cp.Messages...),
+		Messages:  append([]llm.Message{{Role: llm.RoleSystem, Content: SystemPrompt(r.cfg.Now()) + excerpt + sel}}, cp.Messages...),
 		Tools:     r.specs,
 		MaxTokens: r.cfg.MaxTokens,
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -546,5 +547,50 @@ func TestTheAPIRoleAloneQueuesChatMessages(t *testing.T) {
 	}
 	if j := f.job(s.Job.ID); j.State != store.JobQueued || j.Runs != 0 {
 		t.Errorf("job = %s, %d runs", j.State, j.Runs)
+	}
+}
+
+// A conversation about a selection in a real process: the API stats the
+// items with the user's bearer, the list finds it by file id and the worker
+// shows the selection to the model in the system message, never in the goal.
+func TestAConversationAboutASelectionEndToEnd(t *testing.T) {
+	f := newFixture(t, nil)
+	f.fake.PutFile(drive, "/Docs/plan.md", []byte("plan"))
+	id, _ := f.fake.FileID(drive, "/Docs/plan.md")
+	p := llmtest.New(llmtest.Say("A plan.", 1, 1))
+	a, err := Build(bg, f.cfg, f.st, Options{Provider: p, Log: quietLog(), tune: fast()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, a)
+	c := newClient(t, a, f.cfg.AllowedOrigin)
+	c.must(http.StatusCreated, login, http.MethodPost, "/agent-api/v1/enroll", "")
+	var conv struct {
+		ID      string `json:"id"`
+		Context []struct {
+			Path   string `json:"path"`
+			FileID string `json:"file_id"`
+			Type   string `json:"type"`
+		} `json:"context"`
+	}
+	c.must(http.StatusCreated, login, http.MethodPost, "/agent-api/v1/conversations", `{"context":[{"path":"/Docs/plan.md"}]}`).decode(t, &conv)
+	if len(conv.Context) != 1 || conv.Context[0].Path != "/Docs/plan.md" || conv.Context[0].FileID != id || conv.Context[0].Type != "file" {
+		t.Fatalf("conversation = %+v", conv)
+	}
+	var page struct {
+		Conversations []conversationDoc `json:"conversations"`
+	}
+	c.must(http.StatusOK, login, http.MethodGet, "/agent-api/v1/conversations?file_id="+url.QueryEscape(id), "").decode(t, &page)
+	if len(page.Conversations) != 1 || page.Conversations[0].ID != conv.ID {
+		t.Fatalf("by file id = %+v", page)
+	}
+	s := c.send(login, conv.ID, "summarize this")
+	f.waitState(s.Job.ID, store.JobSucceeded, 10*time.Second)
+	req := p.Requests()[0]
+	if sys := req.Messages[0].Content; !strings.Contains(sys, `<data source="selection"`) || !strings.Contains(sys, `"path":"/Docs/plan.md"`) {
+		t.Fatalf("system message lacks the selection:\n%s", sys)
+	}
+	if got := transcript(req); got != "user:summarize this" {
+		t.Errorf("transcript = %s", got)
 	}
 }

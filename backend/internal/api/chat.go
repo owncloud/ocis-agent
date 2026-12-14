@@ -46,7 +46,10 @@ var errDailyChatJobs = newAPIError(http.StatusTooManyRequests, "limit_reached")
 var liveJobStates = []store.JobState{store.JobQueued, store.JobRunning, store.JobWaitingApproval}
 
 func conversationViewOf(c store.Conversation) conversationView {
-	return conversationView{ID: c.ID, Title: c.Title, CreatedAt: timeView(c.CreatedAt), UpdatedAt: timeView(c.UpdatedAt)}
+	return conversationView{
+		ID: c.ID, Title: c.Title, CreatedAt: timeView(c.CreatedAt), UpdatedAt: timeView(c.UpdatedAt),
+		Context: contextViewOf(c.Context),
+	}
 }
 
 // messageJobViewOf is the view of the job answering a user message.
@@ -67,12 +70,22 @@ type titleBody struct {
 	Title json.RawMessage `json:"title"`
 }
 
+type createConversationBody struct {
+	Title   json.RawMessage   `json:"title"`
+	Context []contextItemBody `json:"context"`
+}
+
 // createConversation is POST /agent-api/v1/conversations with an empty
-// body, {} or {"title": "..."}: 201 with the conversation. 409 not_enrolled
-// for a user who has not enrolled, 409 limit_reached at
-// store.MaxConversationsPerUser.
+// body, {} or {"title": "...", "context": [{"path": "..."}]} (both
+// optional): 201 with the conversation. 409 not_enrolled for a user who has
+// not enrolled, 409 limit_reached at store.MaxConversationsPerUser, 400
+// bad_context for a selection the API refuses (contextPaths, statContext).
+// Title and selection are checked before oCIS is asked; then, with a
+// selection, the per-user selection cooldown (429 rate_limited; a refused
+// selection uses it up too), the enrolment and a stat of every item
+// (outside any transaction); then the conversation is stored with it.
 func (s *Server) createConversation(w http.ResponseWriter, r *http.Request) error {
-	var body titleBody
+	var body createConversationBody
 	if err := decodeOptionalBody(w, r, &body); err != nil {
 		return err
 	}
@@ -83,17 +96,37 @@ func (s *Server) createConversation(w http.ResponseWriter, r *http.Request) erro
 			return err
 		}
 	}
-	p, ok := principal(r.Context())
-	if !ok {
-		return errNoPrincipal
+	if err := store.ValidateTitle(title); err != nil {
+		return err
+	}
+	paths, err := contextPaths(body.Context, body.Context != nil)
+	if err != nil {
+		return err
+	}
+	p, bearer, err := caller(r)
+	if err != nil {
+		return err
+	}
+	var items []store.ContextItem
+	if paths != nil {
+		if ok, wait := s.selections.take(p.UserID); !ok {
+			rateLimited(w, r, wait)
+			return nil
+		}
+		if err := s.d.Store.View(r.Context(), func(tx store.Tx) error { return enrolled(tx, p.UserID) }); err != nil {
+			return err
+		}
+		if items, err = s.statContext(r.Context(), p, bearer, paths); err != nil {
+			return err
+		}
 	}
 	var c store.Conversation
-	err := s.d.Store.InTx(r.Context(), func(tx store.Tx) error {
+	err = s.d.Store.InTx(r.Context(), func(tx store.Tx) error {
 		if err := enrolled(tx, p.UserID); err != nil {
 			return err
 		}
 		var err error
-		c, err = tx.InsertConversation(store.Conversation{UserID: p.UserID, Title: title})
+		c, err = tx.InsertConversation(store.Conversation{UserID: p.UserID, Title: title, Context: items})
 		return err
 	})
 	if err != nil {
@@ -112,16 +145,17 @@ func enrolled(tx store.Tx, userID string) error {
 	return err
 }
 
-// listConversations is GET /agent-api/v1/conversations?limit=&cursor=
+// listConversations is GET /agent-api/v1/conversations?limit=&cursor=&file_id=
 // (most recently updated first). The order is by updated_at, so a
 // conversation that gets a message during a walk moves above the cursor:
-// the UI reloads from the top on a change.
+// the UI reloads from the top on a change. file_id keeps the conversations
+// whose selection holds that item; a cursor must then be one of them.
 func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) error {
 	p, ok := principal(r.Context())
 	if !ok {
 		return errNoPrincipal
 	}
-	q, err := query(r, "limit", "cursor")
+	q, err := query(r, "limit", "cursor", "file_id")
 	if err != nil {
 		return err
 	}
@@ -129,17 +163,31 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
+	fileID, err := queryValue(q, "file_id")
+	if err != nil {
+		return err
+	}
+	if _, set := q["file_id"]; set && store.ValidateFileID(fileID) != nil {
+		return errBadQuery
+	}
 	var entries []json.RawMessage
 	var next *string
 	err = s.d.Store.View(r.Context(), func(tx store.Tx) error {
-		f := store.ConversationFilter{Limit: limit + 1}
+		f := store.ConversationFilter{Limit: limit + 1, FileID: fileID}
 		if cursor != "" {
-			c, err := tx.GetConversation(p.UserID, cursor)
+			get := tx.GetConversationHead // the context is read only for the file_id check
+			if fileID != "" {
+				get = tx.GetConversation
+			}
+			c, err := get(p.UserID, cursor)
 			if errors.Is(err, store.ErrNotFound) {
 				return errBadQuery
 			}
 			if err != nil {
 				return err
+			}
+			if fileID != "" && !holds(c, fileID) {
+				return errBadQuery
 			}
 			f.Before = &store.PageKey{At: c.UpdatedAt, ID: c.ID}
 		}
@@ -156,6 +204,16 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) error
 	}
 	writePage(w, "conversations", entries, next)
 	return nil
+}
+
+// holds reports whether the conversation's selection holds the file id.
+func holds(c store.Conversation, fileID string) bool {
+	for _, it := range c.Context {
+		if it.FileID == fileID {
+			return true
+		}
+	}
+	return false
 }
 
 // conversationID is the {id} of the path, or errNotFound for an id of the
@@ -286,7 +344,7 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) error {
 	var next *string
 	err = s.d.Store.View(r.Context(), func(tx store.Tx) error {
 		// an unknown or foreign conversation is 404 before any cursor check
-		if _, err := tx.GetConversation(p.UserID, id); err != nil {
+		if _, err := tx.GetConversationHead(p.UserID, id); err != nil {
 			return err
 		}
 		f := store.MessageFilter{Limit: limit + 1}
@@ -410,7 +468,7 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 		if err := enrolled(tx, p.UserID); err != nil {
 			return err
 		}
-		conv, err := tx.GetConversation(p.UserID, id)
+		conv, err := tx.GetConversationHead(p.UserID, id)
 		if err != nil {
 			return err
 		}

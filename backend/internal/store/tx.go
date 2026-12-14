@@ -298,18 +298,26 @@ type Tx interface {
 	PutCursor(c Cursor) error
 
 	// InsertConversation adds a conversation (ID generated if empty; the
-	// title may be empty). ErrInvalid for a bad title or no user id,
+	// title may be empty) with its Context (ValidateContext; stored in order
+	// and never changed afterwards). ErrInvalid for a bad title or context
+	// or no user id,
 	// ErrNotFound for an unknown user, ErrConflict for a duplicate id and
 	// ErrLimit when the user already holds MaxConversationsPerUser (counted
 	// in this transaction).
 	InsertConversation(c Conversation) (Conversation, error)
-	// GetConversation returns the user's conversation, or ErrNotFound.
+	// GetConversation returns the user's conversation with its context, or
+	// ErrNotFound.
 	GetConversation(userID, id string) (Conversation, error)
+	// GetConversationHead is GetConversation without the context (Context
+	// nil): for checks that do not read it.
+	GetConversationHead(userID, id string) (Conversation, error)
 	// ListConversations returns the user's conversations, most recently
 	// updated first (updated_at DESC, id DESC). The keyset is updated_at, so
 	// a conversation that gets a message or a rename during a walk moves
 	// above the cursor: a walk sees it at most once, maybe not at all (a
-	// client reloads from the top to see it).
+	// client reloads from the top to see it). Every conversation carries its
+	// context; f.FileID narrows the list to the conversations whose context
+	// holds that file id (ErrInvalid for a malformed one).
 	ListConversations(userID string, f ConversationFilter) ([]Conversation, error)
 	// RenameConversation sets the title and moves updated_at. ErrNotFound,
 	// ErrInvalid for a bad title.

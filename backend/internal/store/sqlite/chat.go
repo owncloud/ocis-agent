@@ -63,6 +63,9 @@ func (t *tx) InsertConversation(c store.Conversation) (store.Conversation, error
 	if n >= store.MaxConversationsPerUser {
 		return store.Conversation{}, fmt.Errorf("%w: %d conversations", store.ErrLimit, store.MaxConversationsPerUser)
 	}
+	if err := store.ValidateContext(c.Context); err != nil {
+		return store.Conversation{}, err
+	}
 	if c.ID == "" {
 		c.ID = store.NewID()
 	}
@@ -78,11 +81,74 @@ func (t *tx) InsertConversation(c store.Conversation) (store.Conversation, error
 	case err != nil:
 		return store.Conversation{}, fmt.Errorf("sqlite: insert conversation: %w", err)
 	}
+	for i, it := range c.Context {
+		if _, err := t.q.ExecContext(t.ctx,
+			`INSERT INTO conversation_items(conversation_id, user_id, pos, path, file_id, type, name, size, mtime)
+			 VALUES(?,?,?,?,?,?,?,?,?)`,
+			c.ID, c.UserID, i, it.Path, it.FileID, it.Type, it.Name, itemSize(it), itemTime(it.ModTime)); err != nil {
+			return store.Conversation{}, fmt.Errorf("sqlite: insert conversation item: %w", err)
+		}
+	}
+	if len(c.Context) == 0 {
+		c.Context = nil
+	} else {
+		c.Context = append([]store.ContextItem(nil), c.Context...)
+	}
 	return c, nil
 }
 
-// GetConversation implements store.Tx.
-func (t *tx) GetConversation(userID, id string) (store.Conversation, error) {
+// itemSize is a context item's stored size: NULL for a folder.
+func itemSize(it store.ContextItem) sql.NullInt64 {
+	return sql.NullInt64{Int64: it.Size, Valid: it.Type != store.ItemFolder}
+}
+
+// itemTime is a context item's stored modification time: unix ms, NULL
+// for none (so the epoch stays the epoch).
+func itemTime(v time.Time) sql.NullInt64 {
+	return sql.NullInt64{Int64: ms(v), Valid: !v.IsZero()}
+}
+
+// loadContexts fills the Context of every conversation in cs with one
+// query.
+func (t *tx) loadContexts(userID string, cs []store.Conversation) error {
+	if len(cs) == 0 {
+		return nil
+	}
+	at := make(map[string]int, len(cs))
+	args := []any{userID}
+	for i, c := range cs {
+		at[c.ID] = i
+		args = append(args, c.ID)
+	}
+	rows, err := t.q.QueryContext(t.ctx,
+		`SELECT conversation_id, path, file_id, type, name, size, mtime FROM conversation_items
+		  WHERE user_id = ? AND conversation_id IN (?`+strings.Repeat(",?", len(cs)-1)+`)
+		  ORDER BY conversation_id, pos`, args...)
+	if err != nil {
+		return fmt.Errorf("sqlite: list conversation items: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var it store.ContextItem
+		var size, mod sql.NullInt64
+		if err := rows.Scan(&id, &it.Path, &it.FileID, &it.Type, &it.Name, &size, &mod); err != nil {
+			return fmt.Errorf("sqlite: scan conversation item: %w", err)
+		}
+		it.Size = size.Int64
+		if mod.Valid {
+			it.ModTime = fromMS(mod.Int64)
+		}
+		if i, ok := at[id]; ok {
+			cs[i].Context = append(cs[i].Context, it)
+		}
+	}
+	return rows.Err()
+}
+
+// GetConversationHead implements store.Tx. The store's own existence
+// checks use it too: they never read the context.
+func (t *tx) GetConversationHead(userID, id string) (store.Conversation, error) {
 	c, err := scanConversation(t.q.QueryRowContext(t.ctx,
 		`SELECT `+conversationColumns+` FROM conversations WHERE id = ? AND user_id = ?`, id, userID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -91,28 +157,58 @@ func (t *tx) GetConversation(userID, id string) (store.Conversation, error) {
 	return c, err
 }
 
+// GetConversation implements store.Tx.
+func (t *tx) GetConversation(userID, id string) (store.Conversation, error) {
+	c, err := t.GetConversationHead(userID, id)
+	if err != nil {
+		return store.Conversation{}, err
+	}
+	cs := []store.Conversation{c}
+	if err := t.loadContexts(userID, cs); err != nil {
+		return store.Conversation{}, err
+	}
+	return cs[0], nil
+}
+
 // ListConversations implements store.Tx.
 func (t *tx) ListConversations(userID string, f store.ConversationFilter) ([]store.Conversation, error) {
 	cond, cargs, err := keysetBefore("updated_at", f.Before)
 	if err != nil {
 		return nil, err
 	}
-	args := append(append([]any{userID}, cargs...), chatLimit(f.Limit))
+	args := []any{userID}
+	if f.FileID != "" {
+		if err := store.ValidateFileID(f.FileID); err != nil {
+			return nil, err
+		}
+		cond = ` AND EXISTS (SELECT 1 FROM conversation_items i
+		  WHERE i.user_id = ? AND i.file_id = ? AND i.conversation_id = conversations.id)` + cond
+		args = append(args, userID, f.FileID)
+	}
+	args = append(append(args, cargs...), chatLimit(f.Limit))
 	rows, err := t.q.QueryContext(t.ctx, `SELECT `+conversationColumns+` FROM conversations WHERE user_id = ?`+
 		cond+` ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []store.Conversation
 	for rows.Next() {
 		c, err := scanConversation(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if err := t.loadContexts(userID, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // RenameConversation implements store.Tx.
@@ -135,7 +231,7 @@ func (t *tx) RenameConversation(userID, id, title string) error {
 
 // DeleteConversation implements store.Tx.
 func (t *tx) DeleteConversation(userID, id string) ([]string, error) {
-	if _, err := t.GetConversation(userID, id); err != nil {
+	if _, err := t.GetConversationHead(userID, id); err != nil {
 		return nil, err
 	}
 	rows, err := t.q.QueryContext(t.ctx,
@@ -173,7 +269,7 @@ func (t *tx) InsertMessage(m store.Message) (store.Message, error) {
 	if err := store.ValidateMessage(m.Role, m.Content); err != nil {
 		return store.Message{}, err
 	}
-	if _, err := t.GetConversation(m.UserID, m.ConversationID); err != nil {
+	if _, err := t.GetConversationHead(m.UserID, m.ConversationID); err != nil {
 		return store.Message{}, err
 	}
 	if m.JobID != "" {
@@ -206,7 +302,7 @@ func (t *tx) ListMessages(userID, conversationID string, f store.MessageFilter) 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := t.GetConversation(userID, conversationID); err != nil {
+	if _, err := t.GetConversationHead(userID, conversationID); err != nil {
 		return nil, err
 	}
 	args := append(append([]any{conversationID, userID}, cargs...), chatLimit(f.Limit))
@@ -234,7 +330,7 @@ func (t *tx) ListRecentMessages(userID, conversationID string, n int, excludeJob
 		return nil, store.Invalid("n must be at least 1")
 	}
 	n = min(n, store.MaxRecentMessages)
-	if _, err := t.GetConversation(userID, conversationID); err != nil {
+	if _, err := t.GetConversationHead(userID, conversationID); err != nil {
 		return nil, err
 	}
 	out, err := t.queryMessages(`SELECT `+messageColumns+` FROM messages
