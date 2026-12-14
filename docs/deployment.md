@@ -49,6 +49,11 @@ web assets as the app `agent`, so that `/assets/apps/agent/manifest.json` is ser
   the oCIS container; the dev stack mounts it read-only at `/var/lib/ocis/web/assets/apps/agent`);
 - restart oCIS if the app does not show up.
 
+`frontend/dist/THIRD_PARTY_LICENSES.txt` holds the licence texts of the third-party npm code in
+the bundle (vue, pinia, vue3-gettext, luxon and the ownCloud Web packages come from oCIS Web at run
+time and are not bundled; today only vite's small module preload helper is). Ship it with the
+extension; the build fails if a bundled package has no licence file.
+
 ### Reverse proxy
 
 Route `/agent-api/` to the sidecar and everything else to oCIS. Requirements:
@@ -118,6 +123,14 @@ example next to an existing oCIS: env_file for the master key, a docker secret f
   read through `AGENT_LLM_API_KEY_FILE` must be readable by uid 10001 (`chown 10001` it, keep mode
   0600). A fresh named volume takes the owner of the image's `/data` automatically. Docker Desktop
   (macOS, Windows) maps ownership, so this only shows up on Linux.
+- **Licences.** The project's `LICENSE` and `NOTICE` are in `/usr/share/doc/ocis-agent`. The
+  licence and notice files of every Go module linked into the binary, and Go's own `LICENSE` and
+  `PATENTS`, are in `/licenses/<module path>/`, listed with their versions in
+  `/licenses/INDEX.txt` (`make third-party-licenses` produces the same tree in
+  `backend/bin/third-party-licenses` for the host platform; set `GOOS=linux` for the image's set).
+  The image label `org.opencontainers.image.licenses` (`Apache-2.0`) covers the project's own code;
+  the third-party licences are those in `/licenses`. The packages of the Alpine base layer
+  (busybox, musl and the others) carry their own licences, as provided by the base image.
 - **Health checks.** The image's `HEALTHCHECK` calls `http://127.0.0.1:9300/agent-api/healthz`. If
   you change `AGENT_HTTP_ADDR` or `AGENT_DEBUG_ADDR`, override the health check too. A worker-only
   container (`AGENT_ROLES=worker`) has no API listener: check `http://127.0.0.1:9301/readyz`

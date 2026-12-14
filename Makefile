@@ -2,7 +2,7 @@
 OCIS_DEV_PORT ?= 9200
 AGENT_DEV_PORT ?= 9300
 
-.PHONY: backend-test backend-vet frontend-build frontend-test license-check dev-up dev-down spike sidecar integration-test
+.PHONY: backend-test backend-vet third-party-licenses third-party-licenses-test frontend-build frontend-test license-check dev-up dev-down spike sidecar integration-test
 
 # needs the REUSE tool: uv tool install "reuse[charset-normalizer]"
 license-check:
@@ -15,6 +15,19 @@ backend-vet:
 	go vet -C backend ./...
 	go vet -C backend -tags integration ./internal/integration/...
 	test -z "$$(gofmt -l backend)"
+
+# the licence notices of every module linked into the sidecar binary plus Go's own, as the image ships them in
+# /licenses: backend/bin/third-party-licenses/<module path>/<file> and INDEX.txt (git-ignored). Built like the
+# Dockerfile (static, trimmed); the linked modules depend on the target platform, so set GOOS/GOARCH for another
+# one (the image is linux). Fails if a linked module has no licence file.
+third-party-licenses:
+	CGO_ENABLED=0 go build -C backend -trimpath -ldflags='-s -w' -o bin/ocis-agent ./cmd/ocis-agent
+	rm -rf backend/bin/third-party-licenses
+	sh backend/scripts/third-party-licenses.sh backend/bin/ocis-agent backend/bin/third-party-licenses backend
+
+# the generator's own test (needs go and zip, no Docker)
+third-party-licenses-test:
+	sh backend/scripts/third-party-licenses-test.sh
 
 frontend-build:
 	cd frontend && pnpm install --frozen-lockfile && pnpm build
