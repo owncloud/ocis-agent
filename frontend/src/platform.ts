@@ -6,6 +6,9 @@ import { hasInjectionContext, inject, provide, type App, type InjectionKey } fro
 export interface Platform {
   getToken(): string | undefined
   backendUrl: string
+  // ocisOrigin is the origin of the oCIS Web the extension runs in (''
+  // when unknown): citations link only to private links on it.
+  ocisOrigin: string
   fetch: typeof fetch
   notify(kind: 'success' | 'error' | 'info', title: string, desc?: string): void
   confirm(opts: {
@@ -52,10 +55,22 @@ const backendUrlOf = (v: unknown): string => {
   return ROOT_RELATIVE.test(url) ? url : DEFAULT_BACKEND_URL
 }
 
+// originOf keeps an http(s) origin, normalised by the URL parser.
+const originOf = (v: unknown): string => {
+  if (typeof v !== 'string') return ''
+  try {
+    const u = new URL(v)
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : ''
+  } catch {
+    return ''
+  }
+}
+
 // PlatformDeps are the pieces of the oCIS Web runtime the real platform uses.
 export interface PlatformDeps {
   accessToken: () => string | undefined
   backendUrl: unknown
+  origin: unknown
   fetch: typeof fetch
   showMessage: (m: { title: string; desc?: string; status?: string }) => unknown
   showErrorMessage: (m: { title: string; desc?: string }) => unknown
@@ -77,6 +92,7 @@ export interface PlatformDeps {
 export const createPlatform = (d: PlatformDeps): Platform => ({
   getToken: () => d.accessToken() || undefined,
   backendUrl: backendUrlOf(d.backendUrl),
+  ocisOrigin: originOf(d.origin),
   fetch: d.fetch,
   notify: (kind, title, desc) => {
     const m = { title, ...(desc !== undefined && { desc }) }

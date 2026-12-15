@@ -453,6 +453,74 @@ func mustMsgs(t *testing.T, tx store.Tx, user, conv string) []store.Message {
 }
 
 func runMessages(t *testing.T, f Factory) {
+	t.Run("citations are kept with assistant messages only and validated", func(t *testing.T) {
+		st, _ := open(t, f)
+		mustUser(t, st, "u1")
+		c := addConv(t, st, "u1", "c")
+		cite := store.Citation{Ref: "f0123abcd", FileID: "d$s!x-1", Name: "Contract ‮.pdf", Link: "https://ocis.example/f/d$s%21x-1"}
+		var m store.Message
+		mustTx(t, st, func(tx store.Tx) error {
+			var err error
+			m, err = tx.InsertMessage(store.Message{UserID: "u1", ConversationID: c.ID, Role: store.RoleAssistant, Content: "see [[file:f0123abcd]]", Citations: []store.Citation{cite}})
+			return err
+		})
+		plain := addMsg(t, st, "u1", c.ID, store.RoleAssistant, "no citations", "")
+		got := listMsgs(t, st, "u1", c.ID, store.MessageFilter{})
+		byID := map[string]store.Message{}
+		for _, x := range got {
+			byID[x.ID] = x
+		}
+		if cs := byID[m.ID].Citations; len(cs) != 1 || cs[0] != cite {
+			t.Fatalf("citations = %+v", cs)
+		}
+		if cs := byID[plain.ID].Citations; len(cs) != 0 {
+			t.Fatalf("a message without citations = %+v", cs)
+		}
+		recent := recentMsgs(t, st, "u1", c.ID, 10, "")
+		for _, x := range recent {
+			if x.ID == m.ID && len(x.Citations) != 1 {
+				t.Fatalf("recent = %+v", x)
+			}
+		}
+		ins := func(role string, cs []store.Citation) error {
+			return txErr(st, func(tx store.Tx) error {
+				_, err := tx.InsertMessage(store.Message{UserID: "u1", ConversationID: c.ID, Role: role, Content: "x", Citations: cs})
+				return err
+			})
+		}
+		mod := func(f func(*store.Citation)) []store.Citation { x := cite; f(&x); return []store.Citation{x} }
+		many := make([]store.Citation, store.MaxCitations+1)
+		for i := range many {
+			many[i] = cite
+			many[i].Ref = fmt.Sprintf("f%08x", i)
+		}
+		for name, tc := range map[string]struct {
+			role string
+			cs   []store.Citation
+		}{
+			"user message":   {store.RoleUser, []store.Citation{cite}},
+			"system message": {store.RoleSystem, []store.Citation{cite}},
+			"bad ref":        {store.RoleAssistant, mod(func(c *store.Citation) { c.Ref = "file:1" })},
+			"no file id":     {store.RoleAssistant, mod(func(c *store.Citation) { c.FileID = "" })},
+			"no name":        {store.RoleAssistant, mod(func(c *store.Citation) { c.Name = "" })},
+			"long name":      {store.RoleAssistant, mod(func(c *store.Citation) { c.Name = strings.Repeat("a", 1025) })},
+			"bad utf-8":      {store.RoleAssistant, mod(func(c *store.Citation) { c.Name = "a\xffb" })},
+			"not https":      {store.RoleAssistant, mod(func(c *store.Citation) { c.Link = "javascript:alert(1)" })},
+			"long link":      {store.RoleAssistant, mod(func(c *store.Citation) { c.Link = "https://x/f/" + strings.Repeat("a", 2048) })},
+			"duplicate ref":  {store.RoleAssistant, []store.Citation{cite, cite}},
+			"too many":       {store.RoleAssistant, many},
+		} {
+			if err := ins(tc.role, tc.cs); !errors.Is(err, store.ErrInvalid) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if err := ins(store.RoleAssistant, many[:store.MaxCitations]); err != nil {
+			t.Errorf("at the cap: %v", err)
+		}
+		if err := ins(store.RoleAssistant, mod(func(c *store.Citation) { c.Link = "http://localhost:9200/f/x" })); err != nil {
+			t.Errorf("http link: %v", err)
+		}
+	})
 	t.Run("insert checks role, size, ownership and the job, and bumps the conversation", func(t *testing.T) {
 		st, clk := open(t, f)
 		mustUser(t, st, "u1")

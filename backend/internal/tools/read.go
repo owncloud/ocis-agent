@@ -46,12 +46,22 @@ func parsePath(raw json.RawMessage) (string, error) {
 // (newline, tab) are rejected upstream by ocisclient (hrefToPath), and
 // visibleName escapes the other characters that break or reorder lines, so a
 // name cannot forge extra lines or columns inside the Block.
+// The ref column names the file in a citation ([[file:<ref>]]); it is "-"
+// for an entry without a verified private link, and the ETag is "-" where
+// oCIS sends none (search results).
 func fmtEntry(e ocisclient.Entry) string {
 	kind := "f"
 	if e.Dir {
 		kind = "d"
 	}
-	return fmt.Sprintf("%s\t%d\t%s\t%s\t%s", kind, e.Size, e.ModTime.UTC().Format(time.RFC3339), visibleName(e.ETag), visibleName(e.Path))
+	etag, ref := e.ETag, "-"
+	if etag == "" {
+		etag = "-"
+	}
+	if r, ok := fileRef(e); ok {
+		ref = r.Ref
+	}
+	return fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%s", kind, e.Size, e.ModTime.UTC().Format(time.RFC3339), visibleName(etag), ref, visibleName(e.Path))
 }
 
 // mapErr turns an oCIS error into a refusal the model can read, or passes it
@@ -103,8 +113,9 @@ type listTool struct{ base }
 // NewList returns files.list.
 func NewList() Tool {
 	return listTool{base{
-		name:   "files.list",
-		desc:   "List the files and folders directly inside a folder of the personal space.",
+		name: "files.list",
+		desc: "List the files and folders directly inside a folder of the personal space. " +
+			"Each line: kind (f file, d folder), size, modification time, ETag, ref, path, tab-separated.",
 		schema: schemaPath, risk: RiskRead,
 	}}
 }
@@ -134,7 +145,7 @@ func (listTool) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 	for i, e := range entries {
 		lines[i] = fmtEntry(e)
 	}
-	return Result{Summary: summary, Blocks: []Block{{Source: "listing", Path: p, Content: strings.Join(lines, "\n")}}}, nil
+	return Result{Summary: summary, Blocks: []Block{{Source: "listing", Path: p, Content: strings.Join(lines, "\n")}}, Files: fileRefs(entries)}, nil
 }
 
 // --- files.stat ---
@@ -145,7 +156,7 @@ type statTool struct{ base }
 func NewStat() Tool {
 	return statTool{base{
 		name:   "files.stat",
-		desc:   "Show the type, size, modification time and ETag of a file or folder.",
+		desc:   "Show the type, size, modification time, ETag and ref of a file or folder.",
 		schema: schemaPath, risk: RiskRead,
 	}}
 }
@@ -168,7 +179,7 @@ func (statTool) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 	if !e.Dir {
 		summary = fmt.Sprintf("file, %d bytes", e.Size)
 	}
-	return Result{Summary: summary, Blocks: []Block{{Source: "metadata", Path: p, Content: fmtEntry(e)}}}, nil
+	return Result{Summary: summary, Blocks: []Block{{Source: "metadata", Path: p, Content: fmtEntry(e)}}, Files: fileRefs([]ocisclient.Entry{e})}, nil
 }
 
 // --- files.read_text ---
@@ -190,7 +201,7 @@ func (readText) Prepare(_ context.Context, _ Env, raw json.RawMessage) (Prepared
 }
 
 func metadataResult(summary string, e ocisclient.Entry) Result {
-	return Result{Summary: summary, Blocks: []Block{{Source: "metadata", Path: e.Path, Content: fmtEntry(e)}}}
+	return Result{Summary: summary, Blocks: []Block{{Source: "metadata", Path: e.Path, Content: fmtEntry(e)}}, Files: fileRefs([]ocisclient.Entry{e})}
 }
 
 func (readText) Execute(ctx context.Context, env Env, raw json.RawMessage, _ ExecInfo) (Result, error) {
@@ -228,5 +239,6 @@ func (readText) Execute(ctx context.Context, env Env, raw json.RawMessage, _ Exe
 	return Result{
 		Summary: fmt.Sprintf("read %d bytes", len(data)),
 		Blocks:  []Block{{Source: "file", Path: p, SHA256: sha256Hex(data), Content: string(data)}},
+		Files:   fileRefs([]ocisclient.Entry{st}),
 	}, nil
 }

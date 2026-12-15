@@ -327,7 +327,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		v = jobDetailView{jobView: jobViewOf(summaryOf(j, steps)), Steps: make([]stepView, 0, len(steps))}
+		v = jobDetailView{jobView: jobViewOf(summaryOf(j, steps)), Steps: make([]stepView, 0, len(steps)), Citations: []citationView{}}
 		for _, st := range steps {
 			v.Steps = append(v.Steps, stepView{
 				N: st.N, Kind: st.Kind, Tool: st.Tool, CallID: st.CallID, Status: st.Status,
@@ -338,6 +338,7 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) error {
 		// a checkpoint that does not parse has no answer to show
 		if cp, err := agent.ParseCheckpoint(j.Checkpoint); err == nil {
 			v.Answer = capText(cp.Answer, maxAnswerView)
+			v.Citations = citationViews(cp.Citations)
 		}
 		return nil
 	})

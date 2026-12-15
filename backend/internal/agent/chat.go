@@ -39,13 +39,15 @@ func isChat(j store.Job) bool {
 //     maxHistoryBytes.
 //
 // The runner joins a trailing unanswered question with the goal (withGoal).
+// The kept answers are returned too: their stored citations let a follow-up
+// cite the same files (Checkpoint.noteCitations).
 //
 // Assistant messages keep their role: they are earlier model output, never
 // part of the system prompt. Any failure (a deleted conversation, a store
 // error) means no history: the job runs without it.
-func (r *Runner) history(ctx context.Context, j store.Job) []llm.Message {
+func (r *Runner) history(ctx context.Context, j store.Job) ([]llm.Message, []histEntry) {
 	if !isChat(j) {
-		return nil
+		return nil, nil
 	}
 	var ms []store.Message
 	var states map[string]store.JobStatus
@@ -63,7 +65,7 @@ func (r *Runner) history(ctx context.Context, j store.Job) []llm.Message {
 		states, err = tx.JobStatuses(j.UserID, ids)
 		return err
 	}); err != nil {
-		return nil
+		return nil, nil
 	}
 	var es []histEntry
 	for _, m := range ms {
@@ -79,7 +81,7 @@ func (r *Runner) history(ctx context.Context, j store.Job) []llm.Message {
 		default:
 			continue
 		}
-		es = append(es, histEntry{role: role, content: m.Content, jobID: m.JobID})
+		es = append(es, histEntry{role: role, content: m.Content, jobID: m.JobID, citations: m.Citations})
 	}
 	if len(es) > historyMessages {
 		es = es[len(es)-historyMessages:]
@@ -91,7 +93,13 @@ func (r *Runner) history(ctx context.Context, j store.Job) []llm.Message {
 	for len(es) > 0 && mergedSize(es) > maxHistoryBytes {
 		es = dropOrphans(es[1:])
 	}
-	return merge(es)
+	var answers []histEntry
+	for _, e := range es {
+		if e.role == llm.RoleAssistant {
+			answers = append(answers, e)
+		}
+	}
+	return merge(es), answers
 }
 
 // settledQuestion reports whether a question whose job is in state is
@@ -116,9 +124,10 @@ func withGoal(prefix []llm.Message, goal string) []llm.Message {
 }
 
 type histEntry struct {
-	role    llm.Role
-	content string
-	jobID   string
+	role      llm.Role
+	content   string // capped as replayed
+	jobID     string
+	citations []store.Citation
 }
 
 // dropOrphans drops empty messages and the assistant messages whose job has
@@ -189,6 +198,9 @@ func recordEnd(tx store.Tx, j store.Job, e ending) error {
 		if m.Content == "" {
 			m.Content = noAnswer
 		}
+		// only the stored text's markers, and only files the job's own
+		// results returned
+		m.Citations = resolveCitations(m.Content, e.files)
 	default:
 		m.Role, m.Content = store.RoleSystem, e.reason
 		if m.Content == "" {

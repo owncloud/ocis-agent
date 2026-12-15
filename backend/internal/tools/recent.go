@@ -64,7 +64,7 @@ func newRecentChanges(now func() time.Time) recentChanges {
 		base: base{
 			name: "files.recent_changes",
 			desc: "List what changed recently in the user's watch folders (up to 4 levels deep), newest first. " +
-				"Each line: kind (f file, d folder), size, modification time, ETag, path, tab-separated. " +
+				"Each line: kind (f file, d folder), size, modification time, ETag, ref, path, tab-separated. " +
 				"A folder's time and ETag change whenever anything inside it changes.",
 			schema: schemaRecent, risk: RiskRead,
 		},
@@ -226,6 +226,7 @@ func (t recentChanges) Execute(ctx context.Context, env Env, raw json.RawMessage
 		return changed[i].Path < changed[j].Path
 	})
 	var lines []string
+	var shown []ocisclient.Entry
 	size := 0
 	for _, e := range changed {
 		if len(lines) >= c.limit {
@@ -236,6 +237,7 @@ func (t recentChanges) Execute(ctx context.Context, env Env, raw json.RawMessage
 			break
 		}
 		lines = append(lines, l)
+		shown = append(shown, e)
 		size += len(l) + 1
 	}
 	content := strings.Join(lines, "\n")
@@ -261,5 +263,5 @@ func (t recentChanges) Execute(ctx context.Context, env Env, raw json.RawMessage
 	if dropped > 0 {
 		summary += fmt.Sprintf("; %d entries skipped as unreadable names", dropped)
 	}
-	return Result{Summary: summary, Blocks: []Block{{Source: "changes", Content: content}}}, nil
+	return Result{Summary: summary, Blocks: []Block{{Source: "changes", Content: content}}, Files: fileRefs(shown)}, nil
 }

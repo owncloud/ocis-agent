@@ -145,3 +145,71 @@ describe('MarkdownBlock', () => {
     expect(render('**bol').text()).toBe('**bol')
   })
 })
+
+describe('MarkdownBlock citations', () => {
+  const href = 'https://ocis.example/f/d$s%21item-1'
+  const cites = [
+    { ref: 'f0123abcd', name: 'Contract ‮.pdf', href },
+    { ref: 'f1111aaaa', name: 'b.txt', href: null }
+  ]
+
+  it('renders resolved markers as file chips and every other marker as text', () => {
+    const w = render('A [[file:f0123abcd]] B [[file:f1111aaaa]] C [[file:f9999ffff]]', { citations: cites })
+    const links = w.findAll('a')
+    expect(links).toHaveLength(1)
+    const a = links[0]
+    expect(a.attributes('href')).toBe(href)
+    expect(a.attributes('target')).toBe('_blank')
+    expect(a.attributes('rel')).toBe('noopener noreferrer')
+    expect(a.classes()).toContain('agent-cite')
+    expect(a.find('.agent-cite-name').text()).toBe('Contract \\u{202E}.pdf')
+    expect(a.find('.agent-ctl').exists()).toBe(true)
+    const nolink = w.find('span.agent-cite')
+    expect(nolink.exists()).toBe(true)
+    expect(nolink.text()).toBe('b.txt')
+    // a marker without a citation is a plain chip, never the raw marker
+    expect(w.text()).not.toContain('[[file:')
+    const unknown = w.findAll('span.agent-cite-unknown')
+    expect(unknown).toHaveLength(1)
+    expect(unknown[0].text()).toBe('file')
+    const root = w.element as Element
+    for (const el of [root, ...Array.from(root.querySelectorAll('*'))]) {
+      if (el.tagName === 'A') {
+        expect(Array.from(el.attributes, (x) => x.name).sort()).toEqual(['class', 'href', 'rel', 'target', 'title'])
+      }
+    }
+    expect(w.find('img, script, svg, iframe').exists()).toBe(false)
+  })
+
+  it('makes no chip without citations and never from a model link', () => {
+    const w = render('[[file:f0123abcd]] [x](https://ocis.example/f/d$s%21item-1)')
+    expect(w.find('a').exists()).toBe(false)
+    expect(w.text()).not.toContain('[[file:')
+    const w2 = render('[x](https://ocis.example/f/d$s%21item-1)', { citations: cites })
+    expect(w2.find('a').exists()).toBe(false)
+  })
+
+  it('never builds a link from a citation whose href is not checked', () => {
+    // MarkdownBlock trusts only hrefs resolveCitations produced; an http(s)
+    // check is repeated here as a last line
+    const w = render('[[file:f0123abcd]]', { citations: [{ ref: 'f0123abcd', name: 'x', href: 'javascript:alert(1)' }] })
+    expect(w.find('a').exists()).toBe(false)
+  })
+
+  it('shows no raw marker in the plain text of an answer over the caps', () => {
+    const text = '[[file:f0123abcd]] [[file:f9999ffff]] ' + 'x'.repeat(70000)
+    const w = render(text, { citations: cites })
+    expect(w.find('a').exists()).toBe(false)
+    expect(w.text()).not.toContain('[[file:')
+    expect(w.text().startsWith('Contract \\u{202E}.pdf file x')).toBe(true)
+  })
+
+  it('hides a marker that is still being written in a partial answer', () => {
+    for (const tail of ['[', '[[', '[[fi', '[[file:', '[[file:f01', '[[file:f0123abcd', '[[file:f0123abcd]']) {
+      const w = render('See ' + tail, { partial: true, citations: cites })
+      expect(w.text()).toBe('See')
+    }
+    // a complete one is a chip, also in a partial answer
+    expect(render('See [[file:f0123abcd]]', { partial: true, citations: cites }).find('a.agent-cite').exists()).toBe(true)
+  })
+})

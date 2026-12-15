@@ -188,6 +188,7 @@ export interface Step {
 export interface JobDetail extends Job {
   steps: Step[]
   answer: string // model text: untrusted, capped
+  citations?: Citation[] // the files the answer cites ([] or missing without any)
 }
 
 export type JobPage = Page<'jobs', Job>
@@ -265,6 +266,15 @@ export interface MessageJob {
   partial_state: PartialState | (string & {})
 }
 
+// Citation is a file an assistant answer cites with [[file:<ref>]]: name
+// is untrusted, link must be checked (util/citations) before it is used.
+export interface Citation {
+  ref: string
+  file_id: string
+  name: string
+  link: string
+}
+
 export interface Message {
   id: string
   role: 'user' | 'assistant' | 'system' | (string & {})
@@ -272,6 +282,7 @@ export interface Message {
   job_id: string
   created_at: string | null
   job: MessageJob | null
+  citations?: Citation[] // [] or missing for every message but answers that cite files
 }
 
 export type MessagePage = Page<'messages', Message>

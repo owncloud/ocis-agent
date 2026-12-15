@@ -27,6 +27,9 @@ func SystemPrompt(now time.Time) string {
 		"Actions that change or delete files, or affect other people, are shown to the user for approval and may be rejected. " +
 		"Propose them clearly, and never try to work around a refusal or a rejection.\n" +
 		"Do not repeat a call that was refused or whose outcome is unknown.\n" +
+		"To point the user to a file a tool result listed with a ref, write [[file:<ref>]] (for example [[file:f5e8d7c6b]]); " +
+		"the user sees it as a link to the file. Use these markers only in your answers, never in files or memory notes, " +
+		"and never write links or URLs to files yourself.\n" +
 		"Keep your answers short. When the task is done, reply with the final answer and no tool calls."
 }
 

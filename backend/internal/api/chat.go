@@ -60,7 +60,30 @@ func messageJobViewOf(id string, js store.JobStatus) *messageJobView {
 // messages can be longer than the cap in the store, but the cap holds for
 // all).
 func messageViewOf(m store.Message) messageView {
-	return messageView{ID: m.ID, Role: m.Role, Content: capText(m.Content, maxAnswerView), JobID: m.JobID, CreatedAt: timeView(m.CreatedAt)}
+	v := messageView{ID: m.ID, Role: m.Role, Content: capText(m.Content, maxAnswerView), JobID: m.JobID, CreatedAt: timeView(m.CreatedAt),
+		Citations: []citationView{}}
+	if m.Role == store.RoleAssistant {
+		v.Citations = citationViews(m.Citations)
+	}
+	return v
+}
+
+// citationViews are the views of the valid citations of cs (each checked
+// like a stored one, a ref once, at most store.MaxCitations); never nil.
+func citationViews(cs []store.Citation) []citationView {
+	out := []citationView{}
+	seen := map[string]bool{}
+	for _, c := range cs {
+		if len(out) >= store.MaxCitations {
+			break
+		}
+		if seen[c.Ref] || store.ValidateCitations(store.RoleAssistant, []store.Citation{c}) != nil {
+			continue
+		}
+		seen[c.Ref] = true
+		out = append(out, citationView{Ref: c.Ref, FileID: c.FileID, Name: c.Name, Link: c.Link})
+	}
+	return out
 }
 
 type titleBody struct {

@@ -40,6 +40,7 @@ type Request struct {
 type TokenInfo struct{ Label, Value, User string }
 
 type node struct {
+	id   string // oc:fileid: kept by a move and an overwrite, new for a copy
 	dir  bool
 	data []byte
 	etag string
@@ -98,6 +99,7 @@ type Server struct {
 	// file's folders a second time, repropDelay after the 425 window ends
 	reprop      bool
 	repropDelay time.Duration
+	search      searchConfig
 }
 
 // New starts a fake and stops it when the test ends.
@@ -124,7 +126,7 @@ func (s *Server) AddUser(username, password, userID, driveID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.accounts[username] = &account{username: username, password: password, id: userID, driveID: driveID}
-	s.drives[driveID] = map[string]*node{"/": {dir: true, etag: s.nextETag(), mod: s.clock}}
+	s.drives[driveID] = map[string]*node{"/": {id: driveID + "!root", dir: true, etag: s.nextETag(), mod: s.clock}}
 }
 
 // OIDCToken returns the Bearer value the fake accepts for username. It is a
@@ -214,7 +216,11 @@ func (s *Server) PutFile(driveID, p string, data []byte) string {
 			s.bump(nodes, dir)
 		}
 	}
-	nodes[p] = &node{data: append([]byte(nil), data...)}
+	id := ""
+	if old, ok := nodes[p]; ok {
+		id = old.id
+	}
+	nodes[p] = &node{id: id, data: append([]byte(nil), data...)}
 	s.bump(nodes, p)
 	return nodes[p].etag
 }
@@ -323,6 +329,22 @@ func (s *Server) DropStreams() {
 	s.subs = nil
 }
 
+// newID returns a new file id in drive: "<drive id>!<opaque id>", like oCIS.
+// Callers hold s.mu.
+func (s *Server) newID(drive string) string {
+	s.seq++
+	return fmt.Sprintf("%s!id-%d", drive, s.seq)
+}
+
+// driveOf returns the id of the drive whose node map this is (its root's
+// id names it). Callers hold s.mu.
+func (s *Server) driveOf(nodes map[string]*node) string {
+	if root, ok := nodes["/"]; ok {
+		return strings.TrimSuffix(root.id, "!root")
+	}
+	return ""
+}
+
 func (s *Server) nextETag() string {
 	s.seq++
 	return fmt.Sprintf(`"%d"`, s.seq)
@@ -335,6 +357,9 @@ func (s *Server) bump(nodes map[string]*node, p string) {
 		if n, ok := nodes[p]; ok {
 			n.etag = s.nextETag()
 			n.mod = s.clock
+			if n.id == "" {
+				n.id = s.newID(s.driveOf(nodes))
+			}
 		}
 		if p == "/" {
 			return
@@ -391,6 +416,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.authApp(w, r, acct)
 	case p == ssePath:
 		s.sse(w, r, acct)
+	case strings.HasPrefix(p, davPrefix) && r.Method == "REPORT":
+		s.searchFiles(w, r, acct)
 	case strings.HasPrefix(p, davPrefix):
 		s.dav(w, r, acct)
 	default:
@@ -620,7 +647,11 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, drive string, nodes
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	nodes[p] = &node{data: data, tooEarly: s.postproc, repropagate: s.reprop && s.postproc > 0}
+	id := ""
+	if exists {
+		id = existing.id
+	}
+	nodes[p] = &node{id: id, data: data, tooEarly: s.postproc, repropagate: s.reprop && s.postproc > 0}
 	s.bump(nodes, p)
 	if s.reprop && s.postproc == 0 {
 		s.repropagate(drive, p)
@@ -670,7 +701,11 @@ func (s *Server) moveCopy(w http.ResponseWriter, r *http.Request, drive string, 
 	sort.Strings(keys)
 	for _, k := range keys {
 		src := nodes[k]
-		nodes[dst+strings.TrimPrefix(k, p)] = &node{dir: src.dir, data: append([]byte(nil), src.data...), etag: s.nextETag(), mod: s.clock}
+		id := src.id // a move keeps the file id
+		if r.Method == "COPY" {
+			id = s.newID(drive)
+		}
+		nodes[dst+strings.TrimPrefix(k, p)] = &node{id: id, dir: src.dir, data: append([]byte(nil), src.data...), etag: s.nextETag(), mod: s.clock}
 	}
 	if r.Method == "MOVE" {
 		remove(nodes, p)
@@ -730,6 +765,7 @@ func (s *Server) propfind(w http.ResponseWriter, r *http.Request, drive string, 
 		n := nodes[k]
 		fmt.Fprintf(&b, `<d:response><d:href>%s</d:href><d:propstat><d:prop><d:getetag>%s</d:getetag><d:getlastmodified>%s</d:getlastmodified>`,
 			xmlEscape(s.href(drive, k, n.dir)), n.etag, n.mod.UTC().Format(http.TimeFormat))
+		fmt.Fprintf(&b, `<oc:fileid>%s</oc:fileid><oc:privatelink>%s</oc:privatelink>`, xmlEscape(n.id), xmlEscape(s.privateLink(n.id)))
 		if n.dir {
 			b.WriteString(`<d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`)
 			b.WriteString(`<d:propstat><d:prop><d:getcontentlength></d:getcontentlength></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>`)

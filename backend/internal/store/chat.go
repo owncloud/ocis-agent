@@ -42,6 +42,70 @@ type Message struct {
 	Content        string
 	JobID          string
 	CreatedAt      time.Time
+	// Citations are the files the answer cites, resolved by the runner from
+	// the job's own tool results; only assistant messages carry them.
+	Citations []Citation
+}
+
+// Citation is a file an answer cites with the marker [[file:<Ref>]]. The
+// runner sets it only for a file the job's own tool results returned, with
+// a private link it verified to be on the oCIS origin. Name is untrusted
+// file data.
+type Citation struct {
+	Ref    string `json:"ref"`
+	FileID string `json:"file_id"`
+	Name   string `json:"name"`
+	Link   string `json:"link"`
+}
+
+// Citation limits enforced by the store.
+const (
+	MaxCitations       = 50
+	maxCitationName    = 1024
+	maxCitationFileID  = 512
+	maxCitationLinkLen = 2048
+)
+
+// ValidateCitations checks the citations of a message of role.
+func ValidateCitations(role string, cs []Citation) error {
+	if len(cs) == 0 {
+		return nil
+	}
+	if role != RoleAssistant {
+		return Invalid("only assistant messages carry citations")
+	}
+	if len(cs) > MaxCitations {
+		return Invalid("at most %d citations", MaxCitations)
+	}
+	seen := map[string]bool{}
+	for _, c := range cs {
+		switch {
+		case !validRef(c.Ref):
+			return Invalid("a citation needs a ref of the form f<8 hex digits>")
+		case seen[c.Ref]:
+			return Invalid("duplicate citation ref")
+		case c.FileID == "" || len(c.FileID) > maxCitationFileID || !utf8.ValidString(c.FileID):
+			return Invalid("a citation needs a file id")
+		case c.Name == "" || len(c.Name) > maxCitationName || !utf8.ValidString(c.Name):
+			return Invalid("a citation needs a name of at most %d bytes", maxCitationName)
+		case len(c.Link) > maxCitationLinkLen || !(strings.HasPrefix(c.Link, "https://") || strings.HasPrefix(c.Link, "http://")):
+			return Invalid("a citation needs an http(s) link")
+		}
+		seen[c.Ref] = true
+	}
+	return nil
+}
+
+func validRef(r string) bool {
+	if len(r) != 9 || r[0] != 'f' {
+		return false
+	}
+	for _, c := range r[1:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // ConversationFilter narrows ListConversations. The list order is

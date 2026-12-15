@@ -28,6 +28,7 @@ export default defineWebApplication({
     const platform = createPlatform({
       accessToken: () => authStore.accessToken,
       backendUrl: applicationConfig?.backendUrl,
+      origin: window.location.origin,
       fetch: window.fetch.bind(window),
       showMessage: (m) => messages.showMessage(m),
       showErrorMessage: (m) => messages.showErrorMessage(m),

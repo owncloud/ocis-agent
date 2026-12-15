@@ -16,7 +16,7 @@ import (
 
 const davPrefix = "/remote.php/dav/spaces/"
 
-const propfindBody = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>`
+const propfindBody = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getetag/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/><oc:fileid/><oc:privatelink/></d:prop></d:propfind>`
 
 // Entry is a file or folder in a space.
 type Entry struct {
@@ -25,6 +25,14 @@ type Entry struct {
 	Size    int64
 	ETag    string // as the server sends it, quotes included: ready for If-Match
 	ModTime time.Time
+	// FileID is the oCIS file id ("<drive id>!<item id>"), empty unless it
+	// belongs to the requested drive and has the expected shape. It survives
+	// renames and moves.
+	FileID string
+	// Link is the file's private link (<oCIS URL>/f/<file id>), empty
+	// without a FileID or when oCIS sent one for another origin (see
+	// Client.PrivateLink).
+	Link string
 }
 
 // target is a validated WebDAV address.
@@ -80,16 +88,19 @@ type multistatus struct {
 				Type     struct {
 					Collection *struct{} `xml:"collection"`
 				} `xml:"resourcetype"`
+				FileID      string `xml:"http://owncloud.org/ns fileid"`
+				PrivateLink string `xml:"http://owncloud.org/ns privatelink"`
 			} `xml:"prop"`
 		} `xml:"propstat"`
 	} `xml:"response"`
 }
 
-// hrefToPath turns a PROPFIND href into a path inside the space.
+// hrefToPath turns an href of a method's multistatus (PROPFIND, REPORT)
+// into a path inside the space.
 // Hrefs that are not canonical, hold control characters or an encoded slash,
 // or point at another host are rejected.
-func (c *Client) hrefToPath(href, drive string) (string, error) {
-	bad := fmt.Errorf("ocisclient: PROPFIND: href: %w", ErrMalformed)
+func (c *Client) hrefToPath(method, href, drive string) (string, error) {
+	bad := fmt.Errorf("ocisclient: %s: href: %w", method, ErrMalformed)
 	u, err := url.Parse(href)
 	if err != nil {
 		return "", bad
@@ -105,7 +116,7 @@ func (c *Client) hrefToPath(href, drive string) (string, error) {
 	}
 	prefix := davPrefix + drive
 	if u.Path != prefix && !strings.HasPrefix(u.Path, prefix+"/") {
-		return "", fmt.Errorf("ocisclient: PROPFIND: href outside the requested space: %w", ErrMalformed)
+		return "", fmt.Errorf("ocisclient: %s: href outside the requested space: %w", method, ErrMalformed)
 	}
 	rel := strings.TrimRight(strings.TrimPrefix(u.Path, prefix), "/")
 	if rel == "" {
@@ -145,7 +156,7 @@ func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth string,
 	}
 	var out []Entry
 	for _, r := range ms.Responses {
-		ep, err := c.hrefToPath(r.Href, drive)
+		ep, err := c.hrefToPath("PROPFIND", r.Href, drive)
 		if err != nil && lenient {
 			dropped++
 			continue
@@ -154,7 +165,14 @@ func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth string,
 			return nil, 0, tg, err
 		}
 		e := Entry{Path: ep}
+		var rawID, rawLink string
 		for _, ps := range r.Propstats {
+			if ps.Prop.FileID != "" && rawID == "" {
+				rawID = ps.Prop.FileID
+			}
+			if ps.Prop.PrivateLink != "" && rawLink == "" {
+				rawLink = ps.Prop.PrivateLink
+			}
 			if ps.Prop.ETag != "" && e.ETag == "" {
 				e.ETag = ps.Prop.ETag
 			}
@@ -168,6 +186,7 @@ func (c *Client) propfind(ctx context.Context, cr Creds, drive, p, depth string,
 				e.ModTime = t.UTC()
 			}
 		}
+		e.FileID, e.Link = c.fileRef(drive, rawID, rawLink)
 		out = append(out, e)
 	}
 	if len(out) == 0 {

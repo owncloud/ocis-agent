@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,7 +16,7 @@ const (
 	maxChatLimit     = 200
 
 	conversationColumns = `id, user_id, title, created_at, updated_at`
-	messageColumns      = `id, conversation_id, user_id, role, content, job_id, created_at`
+	messageColumns      = `id, conversation_id, user_id, role, content, job_id, created_at, citations`
 )
 
 func chatLimit(n int) int {
@@ -41,10 +42,16 @@ func scanConversation(row scanner) (store.Conversation, error) {
 func scanMessage(row scanner) (store.Message, error) {
 	var m store.Message
 	var created int64
-	if err := row.Scan(&m.ID, &m.ConversationID, &m.UserID, &m.Role, &m.Content, &m.JobID, &created); err != nil {
+	var cites string
+	if err := row.Scan(&m.ID, &m.ConversationID, &m.UserID, &m.Role, &m.Content, &m.JobID, &created, &cites); err != nil {
 		return store.Message{}, err
 	}
 	m.CreatedAt = fromMS(created)
+	if cites != "" {
+		if err := json.Unmarshal([]byte(cites), &m.Citations); err != nil {
+			return store.Message{}, fmt.Errorf("sqlite: message citations: %w", err)
+		}
+	}
 	return m, nil
 }
 
@@ -173,6 +180,17 @@ func (t *tx) InsertMessage(m store.Message) (store.Message, error) {
 	if err := store.ValidateMessage(m.Role, m.Content); err != nil {
 		return store.Message{}, err
 	}
+	if err := store.ValidateCitations(m.Role, m.Citations); err != nil {
+		return store.Message{}, err
+	}
+	cites := ""
+	if len(m.Citations) > 0 {
+		b, err := json.Marshal(m.Citations)
+		if err != nil {
+			return store.Message{}, fmt.Errorf("sqlite: message citations: %w", err)
+		}
+		cites = string(b)
+	}
 	if _, err := t.GetConversation(m.UserID, m.ConversationID); err != nil {
 		return store.Message{}, err
 	}
@@ -185,8 +203,8 @@ func (t *tx) InsertMessage(m store.Message) (store.Message, error) {
 		m.ID = store.NewID()
 	}
 	m.CreatedAt = t.now()
-	_, err := t.q.ExecContext(t.ctx, `INSERT INTO messages(`+messageColumns+`) VALUES(?,?,?,?,?,?,?)`,
-		m.ID, m.ConversationID, m.UserID, m.Role, m.Content, m.JobID, ms(m.CreatedAt))
+	_, err := t.q.ExecContext(t.ctx, `INSERT INTO messages(`+messageColumns+`) VALUES(?,?,?,?,?,?,?,?)`,
+		m.ID, m.ConversationID, m.UserID, m.Role, m.Content, m.JobID, ms(m.CreatedAt), cites)
 	switch {
 	case isUnique(err):
 		return store.Message{}, fmt.Errorf("%w: message %s exists", store.ErrConflict, m.ID)

@@ -345,7 +345,7 @@ func TestJobDetailWithStepsAndAnswer(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	m := decode(t, rec)
-	wantKeys(t, m, append(jobKeys, "steps", "answer")...)
+	wantKeys(t, m, append(jobKeys, "steps", "answer", "citations")...)
 	if m["answer"] != "Here is the summary." || m["state"] != "succeeded" || m["steps_count"] != float64(2) {
 		t.Errorf("detail = %v", m)
 	}
@@ -363,6 +363,35 @@ func TestJobDetailWithStepsAndAnswer(t *testing.T) {
 	}
 	// a list entry has no steps or answer
 	wantKeys(t, s.listJobs(t, "einstein", "").Jobs[0], jobKeys...)
+}
+
+func TestJobDetailShowsTheAnswersCitations(t *testing.T) {
+	s := newWorkStack(t)
+	c := s.startJob(t, einsteinID, "manual", "review")
+	good := store.Citation{Ref: tools.RefOf("d!1"), FileID: "d!1", Name: "a.txt", Link: "https://ocis.example/f/d%211"}
+	bad := store.Citation{Ref: "not-a-ref", FileID: "d!2", Name: "b.txt", Link: "https://ocis.example/f/d%212"}
+	cp := agent.Checkpoint{V: 1, Messages: []llm.Message{{Role: llm.RoleUser, Content: "goal"}}, Seen: map[string]int{},
+		Answer: "See [[file:" + good.Ref + "]].", Citations: []store.Citation{good, bad}}
+	raw, err := cp.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.finishJob(t, c, store.JobSucceeded, raw, "")
+	m := decode(t, s.as("einstein", http.MethodGet, jobsPath+"/"+c.Job.ID, ""))
+	wantKeys(t, m, append(jobKeys, "steps", "answer", "citations")...)
+	cs, _ := m["citations"].([]any)
+	if len(cs) != 1 {
+		t.Fatalf("citations = %v", m["citations"])
+	}
+	if v := cs[0].(map[string]any); v["ref"] != good.Ref || v["file_id"] != "d!1" || v["name"] != "a.txt" || v["link"] != good.Link {
+		t.Fatalf("citation = %v", v)
+	}
+	// without citations (and without a readable checkpoint) it is []
+	q := s.queuedJob(t, einsteinID, "chat", "fresh")
+	rec := s.as("einstein", http.MethodGet, jobsPath+"/"+q.ID, "")
+	if !strings.Contains(rec.Body.String(), `"citations":[]`) {
+		t.Fatalf("fresh job = %s", rec.Body.String())
+	}
 }
 
 func TestJobDetailEmptyStepsAndGarbageCheckpoint(t *testing.T) {

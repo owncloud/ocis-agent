@@ -86,6 +86,7 @@ describe('createPlatform', () => {
       d: {
         accessToken: () => token,
         backendUrl: undefined as unknown,
+        origin: 'https://ocis.example' as unknown,
         fetch: vi.fn<typeof fetch>(),
         showMessage: (_: { title: string; desc?: string; status?: string }) => undefined,
         showErrorMessage: (_: { title: string; desc?: string }) => undefined,
@@ -203,6 +204,21 @@ describe('createPlatform', () => {
     x.close('other')
     await Promise.resolve()
     expect(settled).toBe(false)
+  })
+
+  it('keeps the oCIS origin only as a normalised http(s) origin', () => {
+    const x = deps()
+    expect(createPlatform(x.d).ocisOrigin).toBe('https://ocis.example')
+    for (const [given, want] of [
+      ['https://OCIS.example:443/', 'https://ocis.example'],
+      ['http://localhost:9200', 'http://localhost:9200'],
+      ['javascript:alert(1)', ''],
+      ['not a url', ''],
+      [undefined, ''],
+      ['null', '']
+    ] as const) {
+      expect(createPlatform({ ...x.d, origin: given }).ocisOrigin, String(given)).toBe(want)
+    }
   })
 
   it('uses the given fetch and the real clock and random source', () => {

@@ -106,7 +106,11 @@ func (r *Runner) Run(ctx context.Context, claim store.Claim) error {
 	if len(cp.Messages) == 0 {
 		// a fresh job: a chat job's conversation, then its goal ending the
 		// last user message
-		cp.Messages = withGoal(r.history(ctx, claim.Job), claim.Job.Goal)
+		prefix, answers := r.history(ctx, claim.Job)
+		cp.Messages = withGoal(prefix, claim.Job.Goal)
+		for _, a := range answers {
+			cp.noteCitations(a.content, a.citations)
+		}
 		if isChat(claim.Job) {
 			// stored at once, even without history, so a requeued run is
 			// never rebuilt and sees the same context

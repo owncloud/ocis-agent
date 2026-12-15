@@ -191,6 +191,9 @@ type jobDetailView struct {
 	jobView
 	Steps  []stepView `json:"steps"`
 	Answer string     `json:"answer"`
+	// Citations are the files the answer cites (the runner resolved them
+	// when the job succeeded; [] otherwise), as in a message view.
+	Citations []citationView `json:"citations"`
 }
 
 // stepView is one timeline entry. Summary is tool-made text that can echo
@@ -343,6 +346,19 @@ type messageView struct {
 	// any assistant or system message (cancelled, or failed by the
 	// reaper): the UI shows the state and error instead of waiting.
 	Job *messageJobView `json:"job"`
+	// Citations are the files an assistant answer cites with its
+	// [[file:<ref>]] markers, resolved by the runner from the job's own tool
+	// results ([] for every other message and for older answers).
+	Citations []citationView `json:"citations"`
+}
+
+// citationView is a cited file. Name is untrusted file data; Link is the
+// file's private link, verified by the runner to be on the oCIS origin.
+type citationView struct {
+	Ref    string `json:"ref"`
+	FileID string `json:"file_id"`
+	Name   string `json:"name"`
+	Link   string `json:"link"`
 }
 
 // messageJobView is the answering job of a user message. Error is the

@@ -207,6 +207,23 @@ describe('JobDetail', () => {
     expect(w.find('.agent-job-detail-answer-section').exists()).toBe(false)
   })
 
+  it('shows the cited files of the answer as file chips', async () => {
+    const job = jobOf('j1', { state: 'succeeded', trigger_kind: 'manual' })
+    const link = 'https://ocis.example/f/d$s%21item-1'
+    const { w } = await setup(
+      jobsState({
+        jobs: [job],
+        answers: { j1: 'See [[file:f0123abcd]] and [[file:f9999ffff]].' },
+        citations: { j1: [{ ref: 'f0123abcd', file_id: 'd$s!item-1', name: 'contract.pdf', link }] }
+      })
+    )
+    const answer = w.find('.agent-job-detail-answer')
+    const a = answer.find('a.agent-cite')
+    expect(a.attributes('href')).toBe(link)
+    expect(a.text()).toBe('contract.pdf')
+    expect(answer.text()).not.toContain('[[file:')
+  })
+
   it('renders the answer as markdown', async () => {
     const job = jobOf('j1', { state: 'succeeded' })
     const { w } = await setup(jobsState({ jobs: [job], answers: { j1: '**a** <b>x</b>' } }))
