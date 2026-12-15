@@ -1,4 +1,4 @@
-import type { Approval, Job, JobDetail, Step } from '../api/types'
+import type { Approval, Job, JobDetail, JobUndo, Step } from '../api/types'
 import { apiErr, json } from './fixtures'
 import type { Call, Handler } from './server'
 
@@ -54,6 +54,8 @@ export interface JobsState {
   approvals: Record<string, Approval[]> // pending approvals per job
   results?: Record<string, Approval[]> // every approval per job (state=all)
   cancel?: Response // the response of every cancel while set
+  undo?: Record<string, JobUndo> // the undo state per job (absent: none in the detail)
+  undoResponse?: Response // the response of every undo request while set
 }
 
 export const jobsState = (over: Partial<JobsState> = {}): JobsState => ({
@@ -89,7 +91,29 @@ export const jobsHandler =
       const j = st.jobs.find((x) => x.id === decodeURIComponent(one[1]))
       if (!j) return apiErr(404, 'not_found')
       const d: JobDetail = { ...j, steps: st.steps[j.id] ?? [], answer: st.answers[j.id] ?? '' }
-      return json(d)
+      const u = st.undo?.[j.id]
+      return json(u ? { ...d, undo: u } : d)
+    }
+    const undo = /^\/jobs\/([^/]+)\/undo$/.exec(c.path)
+    if (undo && c.method === 'POST') {
+      if (st.undoResponse) return st.undoResponse.clone()
+      const id = decodeURIComponent(undo[1])
+      const j = st.jobs.find((x) => x.id === id)
+      if (!j) return apiErr(404, 'not_found')
+      if (!ENDED.includes(j.state)) return apiErr(409, 'job_not_ended')
+      const u = st.undo?.[id]
+      if (!u?.can_undo) return apiErr(409, 'nothing_to_undo')
+      const created = jobOf('undo-' + id, {
+        trigger_kind: 'undo',
+        trigger_ref: id,
+        goal: 'Undo the file changes of an earlier task',
+        state: 'queued',
+        created_at: '2026-01-01T12:00:00Z',
+        updated_at: '2026-01-01T12:00:00Z'
+      })
+      st.jobs.unshift(created)
+      st.undo = { ...st.undo, [id]: { ...u, can_undo: false, reason: 'undo_in_progress', job: { id: created.id, state: 'queued' } } }
+      return json(created, 202)
     }
     const cancel = /^\/jobs\/([^/]+)\/cancel$/.exec(c.path)
     if (cancel && c.method === 'POST') {

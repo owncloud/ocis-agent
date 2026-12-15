@@ -18,6 +18,8 @@ func TestTargetPathsNameWhatEveryEffectfulFileToolChanges(t *testing.T) {
 		"files.move":          `{"from":"/a/file.md","to":"/b/moved.md"}`,
 		"files.copy":          `{"from":"/a/file.md","to":"/b/copied.md"}`,
 		"files.reorganize":    `{"base":"/","items":[{"id":"1","op":"mkdir","path":"/a/new"},{"id":"2","op":"move","from":"/a/file.md","to":"/a/new/file.md"},{"id":"3","op":"trash","path":"/b/keep.md"}]}`,
+		"files.undo": `{"job":"01JAPPRVXX0000000000000000","items":[{"id":"1","ref":"01JAPPRVXX0000000000000000/1","op":"move","from":"/a/file.md","to":"/b/back.md","etag":"\"e\""},` +
+			`{"id":"2","ref":"01JAPPRVXX0000000000000000/2","op":"restore","key":"k","path":"/a/restored.md"}]}`,
 	}
 	reg, err := NewDefault()
 	if err != nil {

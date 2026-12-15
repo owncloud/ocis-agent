@@ -205,7 +205,7 @@ func jobViewOf(j store.JobSummary) jobView {
 	v.Partial, v.PartialState = partialView(j.State, j.JobPartial)
 	// only a chat job's ref is shown: it is the conversation id the server
 	// assigned; refs of other triggers are not part of the view
-	if j.TriggerKind == store.TriggerChat {
+	if j.TriggerKind == store.TriggerChat || j.TriggerKind == store.TriggerUndo {
 		v.TriggerRef = j.TriggerRef
 	}
 	return v
@@ -340,7 +340,8 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) error {
 		if cp, err := agent.ParseCheckpoint(j.Checkpoint); err == nil {
 			v.Answer = capText(cp.Answer, maxAnswerView)
 		}
-		return nil
+		v.Undo, err = undoViewOf(tx, p.UserID, j)
+		return err
 	})
 	if err != nil {
 		return err

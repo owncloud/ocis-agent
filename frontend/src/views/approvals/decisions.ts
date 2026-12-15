@@ -3,9 +3,9 @@ import { useGettext } from 'vue3-gettext'
 import { usePlatform } from '../../platform'
 import { useAgentStore } from '../../stores/agent'
 import { ApiError, describeError, isAbortError } from '../../api/errors'
-import type { Approval, ApprovalState, Decision, DecisionItem, ItemOp, Risk } from '../../api/types'
+import type { Approval, ApprovalState, Decision, DecisionItem, Risk } from '../../api/types'
 import { quote, targetsOf } from './targets'
-import { allItemIds, itemsPayload, parseReorgPreview, reorgCounts } from './reorg'
+import { allItemIds, countOps, itemsPayload, parseReorgPreview, reorgCounts, UNDO_TOOL } from './reorg'
 import { countsLine } from './reorgText'
 
 // The most approvals one bulk decision may carry (the server's limit).
@@ -34,13 +34,18 @@ const subscribed = new WeakSet<object>()
 // confirmed with its counts and never approved when its items cannot be
 // read (reorgCounts), whether or not its preview can be drawn; any other
 // tool is a plain call, whatever its arguments or preview hold.
-export const ITEMS_TOOLS: readonly string[] = ['files.reorganize']
+export const ITEMS_TOOLS: readonly string[] = ['files.reorganize', UNDO_TOOL]
 export const isItemsCall = (a: Approval) => ITEMS_TOOLS.includes(a.tool)
+// isUndoCall: an undo proposal (files.undo), named and counted as an undo
+export const isUndoCall = (a: Pick<Approval, 'tool'>) => a.tool === UNDO_TOOL
+// itemCounts counts the items of a call with items for its tool (null
+// when they cannot be read).
+export const itemCounts = (a: Pick<Approval, 'tool' | 'args'>) => reorgCounts(a.args, a.tool)
 const argItemsOf = (a: Approval): unknown[] => {
   const args = a.args as { items?: unknown } | null
   return args && typeof args === 'object' && Array.isArray(args.items) ? args.items : []
 }
-export const approvable = (a: Approval) => !isItemsCall(a) || reorgCounts(a.args) !== null
+export const approvable = (a: Approval) => !isItemsCall(a) || itemCounts(a) !== null
 
 // drawable: a readable call with items whose preview has both trees and
 // draws every item of its arguments (an argument item the preview does not
@@ -64,7 +69,7 @@ export const drawable = (a: Approval): boolean => {
 // needsReview: a call with items that moves something to the trash needs
 // the full review (the trees) before it is approved: the compact forms
 // offer no Approve for it and leave it out of approving all.
-export const needsReview = (a: Approval) => isItemsCall(a) && (reorgCounts(a.args)?.trash ?? 0) > 0
+export const needsReview = (a: Approval) => isItemsCall(a) && (itemCounts(a)?.trash ?? 0) > 0
 
 // itemIdsOf returns the item ids of a proposal whose items may be ticked
 // one by one: a pending, drawable one (the ids of its arguments, what the
@@ -97,6 +102,7 @@ const fitsRequest = (body: unknown) =>
 interface Sub {
   items: unknown[]
   total: number
+  undo: boolean // of an undo proposal (counted with the undo's ops)
 }
 
 // Risks whose approval needs an explicit confirmation. Unknown risks are
@@ -184,12 +190,11 @@ const createDecisions = (): Decisions => {
       parts.push(line($gettext('Affects: %{targets}'), { targets: targets.map(quote).join(', ') }))
     }
     if (sub) {
-      const count = (op: ItemOp) => sub.items.filter((it) => (it as { op?: unknown }).op === op).length
       parts.push(
         line($gettext('Items: %{picked} of %{total} — %{counts}'), {
           picked: sub.items.length,
           total: sub.total,
-          counts: countsLine({ mkdir: count('mkdir' satisfies ItemOp), move: count('move' satisfies ItemOp), trash: count('trash' satisfies ItemOp) }, $ngettext, interpolate)
+          counts: countsLine(countOps(sub.items), $ngettext, interpolate, sub.undo)
         })
       )
     }
@@ -237,15 +242,16 @@ const createDecisions = (): Decisions => {
   // 'unreadable' when its items cannot be read.
   const picked = (a: Approval): { items?: string[]; sub?: Sub } | null | 'unreadable' => {
     if (!isItemsCall(a)) return {}
-    if (reorgCounts(a.args) === null) return 'unreadable'
+    if (itemCounts(a) === null) return 'unreadable'
     const argItems = argItemsOf(a)
+    const undo = isUndoCall(a)
     const all = itemIdsOf(a)
-    if (!all) return { sub: { items: argItems, total: argItems.length } }
+    if (!all) return { sub: { items: argItems, total: argItems.length, undo } }
     const items = itemsPayload(all, selection(a))
     if (items && items.length === 0) return null
     const keep = new Set(items ?? all)
     const chosen = argItems.filter((it) => keep.has(String((it as { id?: unknown }).id)))
-    return { items, sub: { items: chosen, total: all.length } }
+    return { items, sub: { items: chosen, total: all.length, undo } }
   }
   const unreadable = () =>
     platform.notify('error', $gettext('This proposal cannot be read, so it cannot be approved. Reject it, or ask the agent again.'))
@@ -293,15 +299,11 @@ const createDecisions = (): Decisions => {
   const rest = (left: Approval[], subOf: Map<string, Sub | undefined>) => {
     const subs = left.map((a) => subOf.get(a.id)).filter((x): x is Sub => x !== undefined)
     if (subs.length === 0) return line($gettext('… and %{count} more'), { count: left.length })
-    const count = (op: ItemOp) =>
-      subs.reduce((n, sub) => n + sub.items.filter((it) => (it as { op?: unknown }).op === op).length, 0)
+    // named as an undo only when all of them are undo proposals
+    const undo = subs.every((sub) => sub.undo)
     return line($gettext('… and %{count} more, with %{counts} in all'), {
       count: left.length,
-      counts: countsLine(
-        { mkdir: count('mkdir' satisfies ItemOp), move: count('move' satisfies ItemOp), trash: count('trash' satisfies ItemOp) },
-        $ngettext,
-        interpolate
-      )
+      counts: countsLine(countOps(subs.flatMap((sub) => sub.items)), $ngettext, interpolate, undo)
     })
   }
 

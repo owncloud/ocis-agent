@@ -153,6 +153,11 @@ type JobStatus struct {
 	JobPartial
 	Skill  string  // the job's skill ("" without one)
 	Choice *string // the user's explicit choice (Job.Choice)
+	// Effects counts the changes of the job's approvals whose call executed
+	// or has an unknown outcome (the done and unknown items of a call with
+	// items, else 1; files.undo itself never counts): what an undo could
+	// reverse.
+	Effects int
 }
 
 // MaxJobStatusIDs caps the ids of one JobStatuses call.

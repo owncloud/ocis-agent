@@ -1,5 +1,6 @@
-// A proposal made of items (files.reorganize, later undo) as the server
-// prepares it (docs/api.md, "Reorganize proposals"): the flat list of items
+// A proposal made of items (files.reorganize, files.undo) as the server
+// prepares it (docs/api.md, "Reorganize proposals", "Undo proposals"): the
+// flat list of items
 // and the before and after trees, drawn from the preview alone. Everything
 // in it is untrusted text (names chosen by the model or read from oCIS):
 // show it only as text.
@@ -15,7 +16,7 @@ export const OPEN_ALL_NODES = 80
 
 export interface ReorgItem {
   id: string
-  op: string // mkdir, move or trash (open: shown raw otherwise)
+  op: string // mkdir, move, trash, restore or restore_version (open: shown raw otherwise)
   path?: string
   from?: string
   to?: string
@@ -42,12 +43,22 @@ export interface CannotUndo {
 }
 
 export interface ReorgPreview {
+  action: string // reorganize or undo ('' when absent)
+  job: string // an undo's undone job id ('' otherwise)
   base: string
   items: ReorgItem[]
   before: ReorgNode[]
   after: ReorgNode[]
   cannotUndo: CannotUndo[]
+  // how many changes cannot be undone in all (the list is capped), never
+  // fewer than the list holds
+  cannotUndoTotal: number
+  // the server left the trees out (too large to draw): show the list only
+  treesOmitted: boolean
 }
+
+// The action of an undo proposal (preview.action).
+export const UNDO_ACTION = 'undo'
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const optStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
@@ -119,7 +130,19 @@ const parse = (v: Record<string, unknown>): ReorgPreview | null => {
       })
     }
   }
-  return { base: v.base, items, before, after, cannotUndo }
+  const total =
+    typeof v.cannot_undo_total === 'number' && Number.isSafeInteger(v.cannot_undo_total) ? v.cannot_undo_total : 0
+  return {
+    action: typeof v.action === 'string' ? v.action : '',
+    job: typeof v.job === 'string' ? v.job : '',
+    base: v.base,
+    items,
+    before,
+    after,
+    cannotUndo,
+    cannotUndoTotal: Math.max(total, cannotUndo.length),
+    treesOmitted: v.trees_omitted === true
+  }
 }
 
 // allItemIds returns the ids of the items (of the arguments or the
@@ -136,25 +159,51 @@ export interface ReorgCounts {
   mkdir: number
   move: number
   trash: number
+  restore: number
+  restore_version: number
   total: number
 }
 
+export type OpCounts = Omit<ReorgCounts, 'total'>
+
+// The tool of an undo proposal, and the ops of the items of each tool with
+// items (the server refuses any other).
+export const UNDO_TOOL = 'files.undo'
+const TOOL_OPS: Record<string, readonly string[]> = {
+  'files.reorganize': ['mkdir' satisfies ItemOp, 'move' satisfies ItemOp, 'trash' satisfies ItemOp],
+  [UNDO_TOOL]: [
+    'trash' satisfies ItemOp,
+    'move' satisfies ItemOp,
+    'restore' satisfies ItemOp,
+    'restore_version' satisfies ItemOp
+  ]
+}
+
+// countOps counts these items per op (an op it does not know counts nowhere).
+export const countOps = (items: unknown[]): OpCounts => {
+  const c: OpCounts = { mkdir: 0, move: 0, trash: 0, restore: 0, restore_version: 0 }
+  for (const it of items) {
+    const op = isObj(it) ? it.op : undefined
+    if (typeof op === 'string' && Object.hasOwn(c, op)) c[op as keyof OpCounts]++
+  }
+  return c
+}
+
 // reorgCounts counts the items of the arguments (args.items, what the
-// server runs) per op; null when they cannot be read: no items, an item
-// without a string id or with an op other than mkdir, move or trash, or a
-// repeated id. Shared with every compact view of a proposal.
-export const reorgCounts = (args: unknown): ReorgCounts | null => {
+// server runs) of this tool (files.reorganize by default) per op; null when
+// they cannot be read: no items, an item without a string id or with an op
+// the tool does not have, or a repeated id. Shared with every compact view
+// of a proposal.
+export const reorgCounts = (args: unknown, tool = 'files.reorganize'): ReorgCounts | null => {
   if (!isObj(args) || !Array.isArray(args.items) || args.items.length === 0) return null
-  const c: ReorgCounts = { mkdir: 0, move: 0, trash: 0, total: 0 }
+  const ops = Object.hasOwn(TOOL_OPS, tool) ? TOOL_OPS[tool] : []
   const ids = new Set<string>()
   for (const it of args.items) {
     if (!isObj(it) || typeof it.id !== 'string' || ids.has(it.id)) return null
     ids.add(it.id)
-    if (it.op === ('mkdir' satisfies ItemOp) || it.op === ('move' satisfies ItemOp) || it.op === ('trash' satisfies ItemOp)) c[it.op]++
-    else return null
-    c.total++
+    if (typeof it.op !== 'string' || !ops.includes(it.op)) return null
   }
-  return c
+  return { ...countOps(args.items), total: args.items.length }
 }
 
 // --- trees ---
@@ -290,9 +339,10 @@ export const visibleRows = (root: TreeNode, expanded: Set<string>): Row[] => {
 
 // --- selection ---
 
-// Dependencies: parent maps an item to the new folder (mkdir) its target
-// lies directly in (the server's rule: only an EARLIER mkdir counts);
-// children is the reverse.
+// Dependencies: parent maps an item to the new folder (mkdir) or the
+// restored item (an undo's restore) its target lies directly in (the
+// server's rule: only an EARLIER mkdir or restore counts); children is the
+// reverse. A target is the path of a mkdir or restore, the "to" of a move.
 export interface Dependencies {
   parent: Map<string, string>
   children: Map<string, string[]>
@@ -302,8 +352,9 @@ export const dependencies = (items: ReorgItem[]): Dependencies => {
   const parent = new Map<string, string>()
   const children = new Map<string, string[]>()
   const mkdirs = new Map<string, string>() // path -> id, of the earlier items
+  const makes = (op: string) => op === ('mkdir' satisfies ItemOp) || op === ('restore' satisfies ItemOp)
   for (const it of items) {
-    const target = it.op === ('mkdir' satisfies ItemOp) ? it.path : it.op === ('move' satisfies ItemOp) ? it.to : undefined
+    const target = makes(it.op) ? it.path : it.op === ('move' satisfies ItemOp) ? it.to : undefined
     if (target !== undefined) {
       const dep = mkdirs.get(dirname(cleanPath(target)))
       if (dep !== undefined) {
@@ -311,7 +362,7 @@ export const dependencies = (items: ReorgItem[]): Dependencies => {
         children.set(dep, [...(children.get(dep) ?? []), it.id])
       }
     }
-    if (it.op === ('mkdir' satisfies ItemOp) && it.path !== undefined) {
+    if (makes(it.op) && it.path !== undefined) {
       const p = cleanPath(it.path)
       if (!mkdirs.has(p)) mkdirs.set(p, it.id)
     }

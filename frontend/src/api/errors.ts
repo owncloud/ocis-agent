@@ -35,6 +35,10 @@ const messages: Record<string, (t: Gettext) => string> = {
   conflict: (t) => t('This conflicts with the current state. Reload and try again.'),
   expired: (t) => t('This has expired.'),
   job_ended: (t) => t('The task has already ended, so this can no longer be decided.'),
+  job_not_ended: (t) => t('The task has not ended yet. Its changes can be undone once it has ended.'),
+  not_undoable: (t) => t('This task is an undo itself, so it cannot be undone.'),
+  undo_in_progress: (t) => t('An undo of this task is already waiting, working or waiting for your approval.'),
+  nothing_to_undo: (t) => t('Nothing of this task is left to undo.'),
   stale_arguments: (t) => t('The action changed since it was shown. Review it again.'),
   already_decided: (t) => t('This approval has already been decided.'),
   inconsistent_selection: (t) =>

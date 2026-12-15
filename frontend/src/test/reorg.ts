@@ -111,3 +111,61 @@ export const selectIn = (platform: Platform, a: Approval, ids: string[]) => {
   )
   w.unmount()
 }
+
+// A files.undo proposal as the server prepares it (docs/api.md, "Undo
+// proposals"): restore a trashed folder and move an item back into it (the
+// move depends on the restore), trash a folder the job created, restore the
+// version an overwrite superseded and restore a trashed file; one change
+// listed, of three, cannot be undone.
+export const undoArgs = () => ({
+  job: 'j-done',
+  items: [
+    { id: 'u1', ref: 'a1/3', op: 'restore', path: '/Docs/Old', key: 'k1', file_id: 'f1' },
+    { id: 'u2', ref: 'a1/2', op: 'move', from: '/Docs/New/a.txt', to: '/Docs/Old/a.txt', etag: '"e2"' },
+    { id: 'u3', ref: 'a1/1', op: 'trash', path: '/Docs/New', if_empty: true },
+    { id: 'u4', ref: 'a2', op: 'restore_version', path: '/Docs/c.md', file_id: 'f4', version: 'v4', etag: '"e4"' },
+    { id: 'u5', ref: 'a3', op: 'restore', path: '/Docs/b.txt', key: 'k5', file_id: 'f5' }
+  ]
+})
+
+export const undoPreview = () => ({
+  action: 'undo',
+  job: 'j-done',
+  base: '/Docs',
+  paths: ['/Docs/Old', '/Docs/New/a.txt', '/Docs/Old/a.txt', '/Docs/New', '/Docs/c.md', '/Docs/b.txt'],
+  detail: '',
+  counts: { trash: 1, move: 1, restore: 2, restore_version: 1 },
+  items: [
+    { id: 'u1', op: 'restore', path: '/Docs/Old', kind: 'folder' },
+    { id: 'u2', op: 'move', from: '/Docs/New/a.txt', to: '/Docs/Old/a.txt', kind: 'file', size: 3, etag: '"e2"' },
+    { id: 'u3', op: 'trash', path: '/Docs/New', kind: 'folder' },
+    { id: 'u4', op: 'restore_version', path: '/Docs/c.md', kind: 'file', size: 7, etag: '"e4"' },
+    { id: 'u5', op: 'restore', path: '/Docs/b.txt', kind: 'file' }
+  ],
+  before: [
+    { path: '/Docs', kind: 'folder' },
+    { path: '/Docs/New', kind: 'folder', item: 'u3', op: 'trash' },
+    { path: '/Docs/New/a.txt', kind: 'file', item: 'u2', op: 'move' },
+    { path: '/Docs/Old', kind: 'folder' },
+    { path: '/Docs/c.md', kind: 'file', item: 'u4', op: 'restore_version' }
+  ],
+  after: [
+    { path: '/Docs', kind: 'folder' },
+    { path: '/Docs/Old', kind: 'folder', item: 'u1', op: 'restore' },
+    { path: '/Docs/Old/a.txt', kind: 'file', item: 'u2', op: 'move' },
+    { path: '/Docs/b.txt', kind: 'file', item: 'u5', op: 'restore' },
+    { path: '/Docs/c.md', kind: 'file', item: 'u4', op: 'restore_version' }
+  ],
+  cannot_undo: [{ id: 'a9', op: 'write_new', path: '/Docs/x.md', reason: 'it was changed since' }],
+  cannot_undo_total: 3
+})
+
+export const undoApprovalOf = (id: string, over: Partial<Approval> = {}): Approval =>
+  approvalOf(id, {
+    tool: 'files.undo',
+    risk: 'destructive',
+    args: undoArgs(),
+    preview: undoPreview(),
+    args_hash: 'h-' + id,
+    ...over
+  })

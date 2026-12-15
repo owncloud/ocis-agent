@@ -80,7 +80,8 @@ const (
 
 // ItemRecord is the outcome of one item of a call with items (stored in
 // the call's Result; one per item, skipped and not-run items included). Paths are the approved arguments; ETags come from
-// oCIS. TrashKey is empty: oCIS answers a DELETE without one.
+// oCIS. TrashKey is the key of a deleted item in the trash (its node id,
+// known from a stat before the DELETE: oCIS answers a DELETE without one).
 type ItemRecord struct {
 	ID         string `json:"id"`
 	Op         string `json:"op"`
@@ -90,8 +91,16 @@ type ItemRecord struct {
 	ETagBefore string `json:"etag_before,omitempty"`
 	ETagAfter  string `json:"etag_after,omitempty"`
 	TrashKey   string `json:"trash_key,omitempty"`
-	Status     string `json:"status"`
-	Reason     string `json:"reason,omitempty"`
+	// FileID is the oCIS file id of the item (overwrite, delete, trash),
+	// Version the key of the version an overwrite superseded, and Ref the
+	// original item an undo item reverses ("<approval id>/<item id>").
+	FileID  string `json:"file_id,omitempty"`
+	Version string `json:"version,omitempty"`
+	Ref     string `json:"ref,omitempty"`
+	// Also are the other original items an undo item reverses with it.
+	Also   []string `json:"also,omitempty"`
+	Status string   `json:"status"`
+	Reason string   `json:"reason,omitempty"`
 	// Observed marks a done item whose target state was FOUND, not produced
 	// by a request of this attempt (a resume or a reconcile): it may be an
 	// earlier attempt's work or the user's, so undo must not reverse it
@@ -128,13 +137,23 @@ type rawReorgArgs struct {
 type reorgItem struct {
 	ID, Op         string
 	Path, From, To string // cleaned
-	dep            int    // index of the mkdir that creates the target's parent, or -1
+	dep            int    // index of the mkdir (undo: the restore) that creates the target's parent, or -1
 	source, target string
+	// undo items (files.undo): the reversed item, the trash key, file id
+	// and version of a restore, and a trash that runs only on an empty
+	// folder
+	Ref, Key, FileID, Version string
+	IfEmpty                   bool
+	// Also: the other changes of the original this undo item reverses (a
+	// chain of changes to one item collapsed into one inverse)
+	Also []string
 }
 
 type reorgPlan struct {
 	Base  string
 	Items []reorgItem
+	// verb starts the result summary ("reorganized", "undone")
+	verb string
 }
 
 // below reports whether p is strictly below base.
@@ -176,7 +195,7 @@ func parseReorg(raw json.RawMessage) (reorgPlan, error) {
 	if len(a.Items) == 0 || len(a.Items) > maxReorgItems {
 		return reorgPlan{}, invalid("a reorganization needs 1 to %d items", maxReorgItems)
 	}
-	plan := reorgPlan{Base: base, Items: make([]reorgItem, 0, len(a.Items))}
+	plan := reorgPlan{Base: base, Items: make([]reorgItem, 0, len(a.Items)), verb: verbReorganized}
 	ids := map[string]bool{}
 	owner := map[string]int{} // path -> index of the item that names it
 	for i, ri := range a.Items {
@@ -567,7 +586,8 @@ func itemETags(plan reorgPlan, target string) (map[string]string, error) {
 }
 
 func (it reorgItem) record(etags map[string]string) ItemRecord {
-	return ItemRecord{ID: it.ID, Op: it.Op, Path: it.Path, From: it.From, To: it.To, ETagBefore: etags[it.ID]}
+	return ItemRecord{ID: it.ID, Op: it.Op, Path: it.Path, From: it.From, To: it.To, ETagBefore: etags[it.ID],
+		Ref: it.Ref, Also: it.Also, TrashKey: it.Key, FileID: it.FileID, Version: it.Version}
 }
 
 // Execute applies the items in order. A record claims only what this
@@ -596,6 +616,12 @@ func (t reorganize) Execute(ctx context.Context, env Env, raw json.RawMessage, i
 	if err != nil {
 		return Result{}, err
 	}
+	return runItems(ctx, env, plan, etags, info)
+}
+
+// runItems is the batch of a call with items (files.reorganize,
+// files.undo), as documented on reorganize.Execute.
+func runItems(ctx context.Context, env Env, plan reorgPlan, etags map[string]string, info ExecInfo) (Result, error) {
 	run := newReorgRun(env, plan, etags, info.Resume)
 	recs := make([]ItemRecord, len(plan.Items))
 	// prior reports a definite record the suspended attempt left for item
@@ -615,8 +641,14 @@ func (t reorganize) Execute(ctx context.Context, env Env, raw json.RawMessage, i
 	// they are unknown "not run by the retry", as in the executor's
 	// stoppedOutcome
 	stop := func(i int, status, reason, rest string, cause error) (Result, error) {
+		fileID, key := recs[i].FileID, recs[i].TrashKey
 		recs[i] = plan.Items[i].record(etags)
 		recs[i].Status, recs[i].Reason = status, reason
+		if status == ItemUnknown && plan.Items[i].Op == reorgOpTrash {
+			// a trash item without an answer may be in the trash: an undo
+			// looks for it under its key
+			recs[i].FileID, recs[i].TrashKey = fileID, key
+		}
 		for j := i + 1; j < len(recs); j++ {
 			if prior(j) {
 				continue
@@ -627,7 +659,7 @@ func (t reorganize) Execute(ctx context.Context, env Env, raw json.RawMessage, i
 				recs[j].Status, recs[j].Reason = ItemUnknown, reasonItemRetryStopped
 			}
 		}
-		return reorgResult(recs), fmt.Errorf("tools: reorganize item %s: %w", plan.Items[i].ID, cause)
+		return itemsResult(plan.verb, recs), fmt.Errorf("tools: %s item %s: %w", plan.verb, plan.Items[i].ID, cause)
 	}
 	for i, it := range plan.Items {
 		recs[i] = it.record(etags)
@@ -683,7 +715,7 @@ func (t reorganize) Execute(ctx context.Context, env Env, raw json.RawMessage, i
 			return stop(i, ItemUnknown, reasonItemUncertain, reasonItemNotRun, err)
 		}
 	}
-	return reorgResult(recs), nil
+	return itemsResult(plan.verb, recs), nil
 }
 
 // isDefinite reports an error that means the request was refused.
@@ -878,6 +910,14 @@ func (r reorgRun) apply(ctx context.Context, it reorgItem, rec *ItemRecord, sent
 			rec.ETagAfter = e.ETag
 		}
 	}
+	switch {
+	case it.Op == undoOpRestore:
+		return r.applyRestore(ctx, it, rec, sent)
+	case it.Op == undoOpRestoreVersion:
+		return r.applyRestoreVersion(ctx, it, rec, sent)
+	case it.Op == reorgOpTrash && it.IfEmpty:
+		return r.applyTrashEmpty(ctx, it, rec, sent)
+	}
 	switch it.Op {
 	case reorgOpMkdir:
 		if err := r.guard(ctx, sent); err != nil {
@@ -944,6 +984,9 @@ func (r reorgRun) apply(ctx context.Context, it reorgItem, rec *ItemRecord, sent
 		return r.landed(ctx, it, rec, reasonItemGone)
 	}
 	if it.Op == reorgOpTrash {
+		// the trash key is the item's node id, known only before the DELETE
+		rec.FileID = e.ID
+		rec.TrashKey, _ = ocisclient.TrashKey(e.ID)
 		// oCIS ignores If-Match on DELETE: the comparison above is the guard
 		if err := r.guard(ctx, sent); err != nil {
 			return err
@@ -1061,13 +1104,22 @@ func (r reorgRun) landed(ctx context.Context, it reorgItem, rec *ItemRecord, oth
 	return nil
 }
 
-// reorgResult summarises the records with counts and item ids only.
-func reorgResult(recs []ItemRecord) Result {
+// Verbs of the summaries of calls with items.
+const (
+	verbReorganized = "reorganized"
+	verbUndone      = "undone"
+)
+
+// reorgResult summarises the records of a reorganization.
+func reorgResult(recs []ItemRecord) Result { return itemsResult(verbReorganized, recs) }
+
+// itemsResult summarises the records with counts and item ids only.
+func itemsResult(verb string, recs []ItemRecord) Result {
 	byStatus := map[string][]string{}
 	for _, r := range recs {
 		byStatus[r.Status] = append(byStatus[r.Status], r.ID)
 	}
-	s := fmt.Sprintf("reorganized: %d of %d items done", len(byStatus[ItemDone]), len(recs))
+	s := fmt.Sprintf("%s: %d of %d items done", verb, len(byStatus[ItemDone]), len(recs))
 	for _, st := range []string{ItemSkipped, ItemFailed, ItemUnknown} {
 		if ids := byStatus[st]; len(ids) > 0 {
 			s += fmt.Sprintf("; %d %s (items %s)", len(ids), st, idList(ids))
@@ -1105,6 +1157,12 @@ func (t reorganize) Reconcile(ctx context.Context, env Env, raw json.RawMessage,
 	if err != nil {
 		return Reconciled{}, err
 	}
+	return reconcileItems(ctx, env, plan, etags)
+}
+
+// reconcileItems checks every item of a call with items after a crash, as
+// documented on reorganize.Reconcile.
+func reconcileItems(ctx context.Context, env Env, plan reorgPlan, etags map[string]string) (Reconciled, error) {
 	rctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
 	defer cancel()
 	budget := maxReconcileRequests
@@ -1128,7 +1186,7 @@ func (t reorganize) Reconcile(ctx context.Context, env Env, raw json.RawMessage,
 				recs[j] = plan.Items[j].record(etags)
 				recs[j].Status, recs[j].Reason = ItemUnknown, reasonItemNotChecked
 			}
-			return Reconciled{State: ReconUnknown, Result: reorgResult(recs), Reason: "some items could not be checked in time; please verify them"}, nil
+			return Reconciled{State: ReconUnknown, Result: itemsResult(plan.verb, recs), Reason: "some items could not be checked in time; please verify them"}, nil
 		}
 		if err != nil {
 			return Reconciled{}, err
@@ -1144,7 +1202,7 @@ func (t reorganize) Reconcile(ctx context.Context, env Env, raw json.RawMessage,
 		}
 		recs[i].Status, recs[i].Reason, recs[i].ETagAfter = st, reason, after
 	}
-	res := reorgResult(recs)
+	res := itemsResult(plan.verb, recs)
 	switch {
 	case unknown:
 		return Reconciled{State: ReconUnknown, Result: res, Reason: "the outcome of some items is unknown; please verify them"}, nil
@@ -1156,6 +1214,14 @@ func (t reorganize) Reconcile(ctx context.Context, env Env, raw json.RawMessage,
 
 // check classifies one item; an empty status means nothing happened yet.
 func (r reorgRun) check(ctx context.Context, it reorgItem, before string) (status, reason, after string, err error) {
+	switch {
+	case it.Op == undoOpRestore:
+		return r.checkRestore(ctx, it)
+	case it.Op == undoOpRestoreVersion:
+		return r.checkRestoreVersion(ctx, it, before)
+	case it.Op == reorgOpTrash && it.IfEmpty:
+		return r.checkTrashEmpty(ctx, it)
+	}
 	if it.Op == reorgOpMkdir {
 		e, ok, err := r.statMaybe(ctx, it.Path)
 		switch {
@@ -1224,11 +1290,16 @@ func (reorganize) ItemIDs(raw json.RawMessage) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return planIDs(plan), nil
+}
+
+// planIDs returns the item ids of a plan, in order.
+func planIDs(plan reorgPlan) []string {
 	ids := make([]string, len(plan.Items))
 	for i, it := range plan.Items {
 		ids[i] = it.ID
 	}
-	return ids, nil
+	return ids
 }
 
 // Subset keeps exactly the items with these ids, in their original order,
@@ -1241,6 +1312,12 @@ func (reorganize) Subset(raw json.RawMessage, ids []string) (json.RawMessage, er
 	if err != nil {
 		return nil, err
 	}
+	return subsetItems(raw, plan, ids)
+}
+
+// subsetItems keeps exactly the items of raw (parsed as plan) with these
+// ids, as documented on reorganize.Subset.
+func subsetItems(raw json.RawMessage, plan reorgPlan, ids []string) (json.RawMessage, error) {
 	if len(ids) == 0 {
 		return nil, invalid("a selection needs at least one item")
 	}
@@ -1400,8 +1477,15 @@ const ReasonItemRetryStopped = reasonItemRetryStopped
 const ReasonItemContradicted = reasonItemContradicted
 
 // ItemsSummary is the summary of item records (counts and ids only), as
-// Execute writes it.
-func ItemsSummary(recs []ItemRecord) string { return reorgResult(recs).Summary }
+// Execute writes it (the records of an undo carry the refs they reverse).
+func ItemsSummary(recs []ItemRecord) string {
+	for _, r := range recs {
+		if r.Ref != "" {
+			return itemsResult(verbUndone, recs).Summary
+		}
+	}
+	return reorgResult(recs).Summary
+}
 
 // definiteSkip reports a skip this attempt decided (not one for an item it
 // never reached).

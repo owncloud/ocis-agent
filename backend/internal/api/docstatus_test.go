@@ -33,6 +33,7 @@ func TestAPIDocErrorStatuses(t *testing.T) {
 		errAlreadyExists, errNotText, errFileTooLarge, errNotEnrolled, errTooManyPending, errBudgetExhausted,
 		errStaleArguments, errAlreadyDecided, errExpired, errNotAcknowledgeable, errDailyChatJobs, errStopping,
 		errBadQuery, errCredentialsPaused, errBadContext, errUpstreamMalformed, errSkillNotApplicable,
+		errUndoInProgress, errNothingToUndo, errJobNotEnded, errNotUndoable,
 	} {
 		add(e.code, e.status)
 	}

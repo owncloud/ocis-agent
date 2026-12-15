@@ -196,11 +196,11 @@ func TestBackupDoesNotMigrateTheSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := supportedVersion(t) - 1
-	// undo the latest migration (0020)
+	// undo the latest migration (0021)
 	for _, q := range []string{
-		`ALTER TABLE jobs DROP COLUMN last_fence`,
-		`PRAGMA user_version = 19`,
-		`UPDATE system SET value = '19' WHERE key = 'schema_version'`,
+		`DROP INDEX jobs_trigger`,
+		`PRAGMA user_version = 20`,
+		`UPDATE system SET value = '20' WHERE key = 'schema_version'`,
 	} {
 		if _, err := s.w.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)

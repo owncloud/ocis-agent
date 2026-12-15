@@ -5,7 +5,7 @@ import { PLATFORM_KEY } from '../../platform'
 import { apiErr, approvalOf, json } from '../../test/fixtures'
 import { fakeServer, startStore, type Handler } from '../../test/server'
 import type { Approval } from '../../api/types'
-import { reorgApprovalOf, reorgArgs, selectIn } from '../../test/reorg'
+import { reorgApprovalOf, reorgArgs, selectIn, undoApprovalOf, undoArgs } from '../../test/reorg'
 
 let wrapper: VueWrapper | undefined
 afterEach(() => {
@@ -652,6 +652,18 @@ describe('ApprovalCard with a proposal of items', () => {
       expect(decisions(server).map((c) => c.body)).toEqual([{ decision: 'approve', args_hash: a.args_hash }])
       expect(w.emitted('decided')).toEqual([['approve']])
       expect(w.emitted('attempted')).toHaveLength(1)
+    })
+
+    it('counts an undo proposal with the undo ops', async () => {
+      const args = undoArgs()
+      args.items = args.items.filter((it) => it.op !== 'trash')
+      const a = undoApprovalOf(`u-compact-${Math.random()}`, { args })
+      const { w } = await mountCompact(a)
+      expect(w.find('.agent-card-reorg-counts').text()).toBe(
+        '0 to the trash, 1 move back, 2 restored from the trash, 1 earlier version restored'
+      )
+      expect(w.find('.agent-card-reorg-ticked').text()).toBe('All 4 items ticked')
+      expect(w.findAll('.agent-card-actions button').map((b) => b.text())).toEqual(['Reject', 'Approve all'])
     })
 
     it('offers only Reject and Review… for a proposal that moves items to the trash', async () => {

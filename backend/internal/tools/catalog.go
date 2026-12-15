@@ -5,7 +5,7 @@ package tools
 func All() []Tool {
 	return []Tool{
 		NewListSpaces(), NewList(), NewStat(), NewReadText(), NewRecentChanges(),
-		NewCreateFolder(), NewWriteNew(), NewOverwrite(), NewMove(), NewCopy(), NewDelete(), NewReorganize(),
+		NewCreateFolder(), NewWriteNew(), NewOverwrite(), NewMove(), NewCopy(), NewDelete(), NewReorganize(), NewUndo(),
 		NewMemoryList(), NewMemoryRead(), NewMemoryWrite(),
 	}
 }

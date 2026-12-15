@@ -94,7 +94,7 @@ func (g *Gate) Request(ctx context.Context, claim store.Claim, pending []Pending
 			return err
 		}
 		for _, p := range pending {
-			if !sk.Allows(p.Call.Tool) {
+			if !jobAllows(claim.Job, sk, p.Call.Tool) {
 				return ErrNotAllowed
 			}
 		}

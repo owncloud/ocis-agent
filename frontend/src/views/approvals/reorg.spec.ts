@@ -13,7 +13,7 @@ import {
   visibleRows,
   type TreeNode
 } from './reorg'
-import { bigReorg, reorgArgs, reorgPreview } from '../../test/reorg'
+import { bigReorg, reorgArgs, reorgPreview, undoArgs, undoPreview } from '../../test/reorg'
 
 const preview = () => parseReorgPreview(reorgPreview())!
 
@@ -71,12 +71,35 @@ describe('parseReorgPreview', () => {
       { id: 'u1', op: 'move', from: '/Downloads/a', to: '/Downloads/b', path: undefined, reason: 'it was changed since' },
       { id: undefined, op: undefined, from: undefined, to: undefined, path: '/Downloads/c', reason: 'it is no longer in the trash' }
     ])
+    // without cannot_undo_total the list is all there is
+    expect(p.cannotUndoTotal).toBe(1 + 1)
+  })
+
+  it('reads an undo preview: its action, the undone job and how many changes cannot be undone in all', () => {
+    const p = parseReorgPreview(undoPreview())!
+    expect(p.action).toBe('undo')
+    expect(p.job).toBe('j-done')
+    expect(p.items.map((it) => it.op)).toEqual(['restore', 'move', 'trash', 'restore_version', 'restore'])
+    expect(p.cannotUndo).toHaveLength(1)
+    expect(p.cannotUndoTotal).toBe(3)
+    // a total below the list (or not a count) is the list's length
+    expect(parseReorgPreview({ ...undoPreview(), cannot_undo_total: 0 })!.cannotUndoTotal).toBe(1)
+    expect(parseReorgPreview({ ...undoPreview(), cannot_undo_total: '9' })!.cannotUndoTotal).toBe(1)
+    expect(parseReorgPreview(reorgPreview())!.action).toBe('reorganize')
   })
 })
 
 describe('reorgCounts', () => {
   it('counts the items of the arguments per op', () => {
-    expect(reorgCounts(reorgArgs())).toEqual({ mkdir: 2, move: 3, trash: 1, total: 6 })
+    expect(reorgCounts(reorgArgs())).toEqual({ mkdir: 2, move: 3, trash: 1, restore: 0, restore_version: 0, total: 6 })
+    expect(reorgCounts(reorgArgs(), 'files.reorganize')).toEqual(reorgCounts(reorgArgs()))
+  })
+
+  it('counts the items of an undo, whose ops differ', () => {
+    expect(reorgCounts(undoArgs(), 'files.undo')).toEqual({ mkdir: 0, move: 1, trash: 1, restore: 2, restore_version: 1, total: 5 })
+    // an op of the other tool makes the arguments unreadable
+    expect(reorgCounts(undoArgs(), 'files.reorganize')).toBeNull()
+    expect(reorgCounts(reorgArgs(), 'files.undo')).toBeNull()
   })
 
   it('is null when the arguments cannot be read', () => {
@@ -178,6 +201,22 @@ describe('dependencies and selection', () => {
     expect([...s].sort()).toEqual(['5', '6'])
     const s2 = setItems(all, ['3'], false, deps)
     expect([...s2].sort()).toEqual(['1', '2', '5', '6'])
+  })
+
+  it('makes an undo item wait for the earlier restore of the folder it goes into', () => {
+    const d = dependencies(parseReorgPreview(undoPreview())!.items)
+    expect(d.parent.get('u2')).toBe('u1')
+    expect([...d.parent.keys()]).toEqual(['u2'])
+    const ids = new Set(allItemIds(undoArgs().items))
+    expect([...setItems(ids, ['u1'], false, d)].sort()).toEqual(['u3', 'u4', 'u5'])
+    expect([...setItems(new Set<string>(), ['u2'], true, d)].sort()).toEqual(['u1', 'u2'])
+    // only an EARLIER restore counts
+    const late = dependencies([
+      { id: 'a', op: 'restore', path: '/D/b.txt', kind: 'file' },
+      { id: 'b', op: 'restore', path: '/D/F/x', kind: 'file' },
+      { id: 'c', op: 'restore', path: '/D/F', kind: 'folder' }
+    ])
+    expect(late.parent.size).toBe(0)
   })
 
   it('ticking an item ticks the new folders it needs', () => {

@@ -134,6 +134,48 @@
           :to="{ name: `${APPID}-chat-conversation`, params: { id: conversation } }"
           v-text="$gettext('Open the conversation')"
         />
+        <router-link
+          v-if="undone"
+          class="agent-job-detail-undone"
+          :to="{ name: `${APPID}-tasks-job`, params: { id: undone } }"
+          v-text="$gettext('Open the undone task')"
+        />
+
+        <section v-if="undoShown" class="agent-job-detail-undo" aria-labelledby="agent-job-undo-h">
+          <h3 id="agent-job-undo-h" class="agent-card-title" v-text="$gettext('Undo')" />
+          <p class="agent-job-detail-undo-count" v-text="effectsText" />
+          <p
+            v-if="started"
+            class="agent-job-detail-undo-started agent-notice agent-notice--info"
+            role="status"
+          >
+            <span v-text="$gettext('An undo has started. Nothing changes until you approve it.')" />{{ ' ' }}<router-link
+              :to="{ name: `${APPID}-tasks-job`, params: { id: started.id } }"
+              v-text="$gettext('Open the undo task')"
+            />
+          </p>
+          <p v-if="hint" class="agent-job-detail-undo-hint">
+            <span v-text="hint" /><template v-if="inProgress">{{ ' ' }}<router-link
+                :to="{ name: `${APPID}-tasks-job`, params: { id: inProgress } }"
+                v-text="$gettext('Open the undo task')"
+            /></template>
+          </p>
+          <div v-if="canUndo" class="agent-job-detail-actions">
+            <oc-button
+              appearance="outline"
+              size="small"
+              :disabled="jobs.undoing"
+              @click="jobs.undo(job.id)"
+              v-text="$gettext('Undo changes')"
+            />
+            <router-link
+              v-if="undo?.job"
+              class="agent-job-detail-undo-last"
+              :to="{ name: `${APPID}-tasks-job`, params: { id: undo.job.id } }"
+              v-text="$gettext('Open the last undo')"
+            />
+          </div>
+        </section>
 
         <div v-if="live" class="agent-job-detail-actions">
           <oc-button
@@ -175,16 +217,28 @@ import { useAgentStore } from '../../stores/agent'
 import { APPID } from '../../appid'
 import { formatTime } from '../../util/format'
 import { isLiveState, useJobsStore } from '../../stores/jobs'
-import { conversationOf, errorText, stateLabel, stepKindLabel, stateTone, tokenCount, triggerLabel } from './labels'
-import type { JobState, PartialState } from '../../api/types'
+import {
+  conversationOf,
+  errorText,
+  stateLabel,
+  stepKindLabel,
+  stateTone,
+  tokenCount,
+  triggerLabel,
+  undoHint,
+  undoneJobOf,
+  undoOf
+} from './labels'
+import type { JobState, PartialState, UndoReason } from '../../api/types'
 
 // JobDetail shows the open job of the jobs store: goal, facts, error, the
 // pending approvals (decided inline or in the inbox), the answer and the steps;
-// a chat job links to its conversation.
+// a chat job links to its conversation, an undo job to the job it undoes.
+// An ended job with file changes offers to undo them (or says why not).
 // Goal, answer, tools, statuses and summaries are untrusted text.
 const jobs = useJobsStore()
 const agent = useAgentStore()
-const { $gettext, interpolate } = useGettext()
+const { $gettext, $ngettext, interpolate } = useGettext()
 
 const retry = () => {
   void jobs.refreshDetail()
@@ -214,6 +268,28 @@ const partial = computed(() => {
   return { text: typeof j.partial === 'string' ? j.partial : '', state: st }
 })
 const reason = computed(() => errorText(String(job.value?.error ?? ''), $gettext))
+
+// --- undo
+const undone = computed(() => (job.value ? undoneJobOf(job.value) : null))
+const undo = computed(() => undoOf(detail.value))
+// canUndo: the server would accept an undo now (never for a live job)
+const canUndo = computed(() => !live.value && undo.value?.can_undo === true)
+const started = computed(() => (jobs.undoStarted && jobs.undoStarted.of === job.value?.id ? jobs.undoStarted.job : null))
+const running = computed(() => undo.value?.reason === ('undo_in_progress' satisfies UndoReason))
+// hint: why the changes cannot be undone now (the undo just started says
+// so itself)
+const hint = computed(() =>
+  undo.value && !canUndo.value && !(started.value && running.value)
+    ? undoHint({ ...undo.value, can_undo: false }, $gettext)
+    : null
+)
+// inProgress: the undo job to link to while an undo runs
+const inProgress = computed(() => (running.value && !canUndo.value ? (undo.value?.job?.id ?? null) : null))
+const undoShown = computed(() => canUndo.value || hint.value !== null || started.value !== null)
+const effectsText = computed(() => {
+  const n = undo.value?.effects ?? 0
+  return interpolate($ngettext('This task made %{n} change to your files.', 'This task made %{n} changes to your files.', n), { n }, true)
+})
 
 const tokensText = (i: number, o: number) =>
   interpolate($gettext('%{in} in, %{out} out'), { in: String(i ?? 0), out: String(o ?? 0) })
@@ -275,6 +351,22 @@ const tokensText = (i: number, o: number) =>
 .agent-job-detail-error,
 .agent-job-detail-alert {
   margin: 0;
+}
+.agent-job-detail-undo {
+  display: flex;
+  flex-direction: column;
+  gap: var(--agent-space-2);
+  margin-top: var(--agent-space-4);
+}
+.agent-job-detail-undo p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.agent-job-detail-undo .agent-job-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--agent-space-2) var(--agent-space-3);
 }
 .agent-job-detail-approvals,
 .agent-job-detail-results,

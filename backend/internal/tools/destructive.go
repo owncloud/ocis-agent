@@ -61,14 +61,40 @@ func (t overwrite) Execute(ctx context.Context, env Env, raw json.RawMessage, in
 	if info.TargetETag == "" {
 		return Result{}, errNoTargetETag
 	}
+	rec := ItemRecord{Op: OpOverwrite, Path: a.Path, ETagBefore: info.TargetETag}
 	// If-Match is enforced by oCIS on PUT (409 or 412 when the file changed)
-	if _, err := env.Files.Put(ctx, env.Creds, env.DriveID, a.Path, []byte(a.Content), info.TargetETag); err != nil {
+	etag, err := env.Files.Put(ctx, env.Creds, env.DriveID, a.Path, []byte(a.Content), info.TargetETag)
+	if err != nil {
 		if errors.Is(err, ocisclient.ErrPrecondition) {
 			return Result{}, changed("%s changed or disappeared after the approval; nothing was overwritten", a.Path)
 		}
-		return Result{}, mapErr(err, a.Path)
+		err = mapErr(err, a.Path)
+		return failedOrUnknown(err, rec), err
 	}
-	return Result{Summary: fmt.Sprintf("overwrote the file (%d bytes)", len(a.Content))}, nil
+	rec.Status, rec.ETagAfter = ItemDone, etag
+	rec.FileID, rec.Version = supersededVersion(ctx, env, a.Path, info.TargetETag)
+	return withRecord(Result{Summary: fmt.Sprintf("overwrote the file (%d bytes)", len(a.Content))}, rec), nil
+}
+
+// supersededVersion finds, best effort, the file id of path and the key of
+// the version that holds the content with ETag before (oCIS keeps the
+// replaced content as a version carrying the ETag it had); empty when the
+// lookup fails (an undo then looks it up again).
+func supersededVersion(ctx context.Context, env Env, p, before string) (fileID, version string) {
+	e, ok, err := statMaybe(ctx, env, p)
+	if err != nil || !ok || e.ID == "" {
+		return "", ""
+	}
+	vs, err := env.Files.ListVersions(ctx, env.Creds, env.DriveID, e.ID)
+	if err != nil {
+		return e.ID, ""
+	}
+	for _, v := range vs {
+		if before != "" && v.ETag == before {
+			return e.ID, v.Key
+		}
+	}
+	return e.ID, ""
 }
 
 func (t overwrite) Reconcile(ctx context.Context, env Env, raw json.RawMessage, info ExecInfo) (Reconciled, error) {
@@ -87,7 +113,9 @@ func (t overwrite) Reconcile(ctx context.Context, env Env, raw json.RawMessage, 
 	}
 	data, _, err := env.Files.Get(ctx, env.Creds, env.DriveID, a.Path, env.limits().MaxReadBytes)
 	if err == nil && sha256Hex(data) == sha256Hex([]byte(a.Content)) {
-		return Reconciled{State: ReconDone, Result: Result{Summary: fmt.Sprintf("overwrote the file (%d bytes)", len(a.Content))}}, nil
+		rec := ItemRecord{Op: OpOverwrite, Path: a.Path, ETagBefore: info.TargetETag, ETagAfter: e.ETag, Status: ItemDone, Observed: true}
+		rec.FileID, rec.Version = supersededVersion(ctx, env, a.Path, info.TargetETag)
+		return Reconciled{State: ReconDone, Result: withRecord(Result{Summary: fmt.Sprintf("overwrote the file (%d bytes)", len(a.Content))}, rec)}, nil
 	}
 	if err != nil && !errors.Is(err, ocisclient.ErrTooLarge) {
 		return Reconciled{}, mapErr(err, a.Path)
@@ -155,19 +183,30 @@ func (t deleteTool) Execute(ctx context.Context, env Env, raw json.RawMessage, i
 	if err != nil {
 		return Result{}, err
 	}
+	rec := ItemRecord{Op: OpDelete, Path: p, ETagBefore: info.TargetETag}
+	gone := func() Result {
+		rec.Status, rec.Reason = ItemSkipped, reasonItemTrashGone
+		return withRecord(Result{Summary: "the item was already gone"}, rec)
+	}
 	if !ok {
-		return Result{Summary: "the item was already gone"}, nil
+		return gone(), nil
 	}
 	if e.ETag != info.TargetETag {
 		return Result{}, changed("%s changed after the approval; nothing was deleted", p)
 	}
+	// the trash key is the item's node id: known before the DELETE, which
+	// answers without one
+	rec.FileID = e.ID
+	rec.TrashKey, _ = ocisclient.TrashKey(e.ID)
 	if err := env.Files.Delete(ctx, env.Creds, env.DriveID, p); err != nil {
 		if errors.Is(err, ocisclient.ErrNotFound) {
-			return Result{Summary: "the item was already gone"}, nil
+			return gone(), nil
 		}
-		return Result{}, mapErr(err, p)
+		err = mapErr(err, p)
+		return failedOrUnknown(err, rec), err
 	}
-	return Result{Summary: "deleted the item (moved to the trash)"}, nil
+	rec.Status = ItemDone
+	return withRecord(Result{Summary: "deleted the item (moved to the trash)"}, rec), nil
 }
 
 func (t deleteTool) Reconcile(ctx context.Context, env Env, raw json.RawMessage, info ExecInfo) (Reconciled, error) {
@@ -180,7 +219,9 @@ func (t deleteTool) Reconcile(ctx context.Context, env Env, raw json.RawMessage,
 	case err != nil:
 		return Reconciled{}, err
 	case !ok:
-		return Reconciled{State: ReconDone, Result: Result{Summary: "the item was already gone"}}, nil
+		// gone, but not seen going: observed (an undo looks for it in the trash)
+		rec := ItemRecord{Op: OpDelete, Path: p, ETagBefore: info.TargetETag, Status: ItemDone, Observed: true}
+		return Reconciled{State: ReconDone, Result: withRecord(Result{Summary: "the item was already gone"}, rec)}, nil
 	case info.TargetETag != "" && e.ETag == info.TargetETag:
 		return Reconciled{State: ReconRetry}, nil
 	}

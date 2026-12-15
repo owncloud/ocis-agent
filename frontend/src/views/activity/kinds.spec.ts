@@ -18,6 +18,7 @@ describe('activity kinds', () => {
       'memory_edited',
       'job_finished',
       'job_cancelled',
+      'job_undo_requested',
       'chat_message',
       'conversation_deleted',
       'agent_paused',
@@ -45,6 +46,7 @@ describe('activity kinds', () => {
     expect(kindLabel('proactive_started', t)).toBe('Review started')
     expect(kindLabel('skill_used', t)).toBe('Skill used')
     expect(kindLabel('proactive_skipped', t)).toBe('Review skipped')
+    expect(kindLabel('job_undo_requested', t)).toBe('Undo requested')
   })
 
   it('has no label for an unknown kind, also not for inherited names', () => {
@@ -81,7 +83,7 @@ describe('activity kinds', () => {
     const icons = new Set([
       'hourglass', 'checkbox-circle', 'time', 'tools', 'play-circle', 'forbid', 'brain', 'file-edit', 'task',
       'close-circle', 'chat-3', 'chat-delete', 'pause-circle', 'settings-3', 'search-eye', 'key-2', 'lock',
-      'alarm-warning', 'stop-circle', 'magic'
+      'alarm-warning', 'stop-circle', 'magic', 'arrow-go-back'
     ])
     for (const k of KNOWN_KINDS) expect(icons.has(kindIcon(k))).toBe(true)
     expect(kindIcon('brand_new')).toBe('question')

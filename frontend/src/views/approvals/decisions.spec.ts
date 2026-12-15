@@ -5,7 +5,7 @@ import { useDecisions, type Decisions } from './decisions'
 import { PLATFORM_KEY } from '../../platform'
 import { apiErr, approvalOf, json } from '../../test/fixtures'
 import { fakeServer, startStore, type Handler } from '../../test/server'
-import { bigReorg, reorgApprovalOf, reorgArgs } from '../../test/reorg'
+import { bigReorg, reorgApprovalOf, reorgArgs, undoApprovalOf, undoArgs } from '../../test/reorg'
 import { allItemIds } from './reorg'
 
 let wrapper: VueWrapper | undefined
@@ -129,6 +129,35 @@ describe('partial approval of a proposal with items', () => {
     expect(posted(server, '/approvals/r-write/decision')).toEqual([])
     const msg = platform.confirm.mock.calls[0][0].message
     expect(msg).toContain('Items: 5 of 5 — 2 new folders, 3 moves, 0 to the trash')
+  })
+
+  it('approves part of an undo proposal like a reorganization, with the undo counts', async () => {
+    const a = undoApprovalOf('u-part')
+    const { d, platform, server } = await setupWith((c) =>
+      c.path === '/approvals/u-part/decision' ? json({ ...a, state: 'approved' }) : undefined
+    )
+    expect(d.selectable(a)).toBe(true)
+    expect(d.drawable(a)).toBe(true)
+    expect(d.approvable(a)).toBe(true)
+    // it trashes a folder the job created: reviewed in full first
+    expect(d.needsReview(a)).toBe(true)
+    d.select(a, new Set(['u4', 'u5']))
+    expect(await d.decide(a, 'approve')).toBe(true)
+    expect(platform.confirm.mock.calls[0][0].message).toContain(
+      'Items: 2 of 5 — 0 to the trash, 0 moves back, 1 restored from the trash, 1 earlier version restored'
+    )
+    expect(posted(server, '/approvals/u-part/decision')).toEqual([
+      { decision: 'approve', args_hash: 'h-u-part', items: ['u4', 'u5'] }
+    ])
+  })
+
+  it('cannot approve an undo whose items hold an op an undo does not have', async () => {
+    const args = undoArgs()
+    args.items.push({ id: 'u9', ref: 'a4', op: 'mkdir', path: '/Docs/Z' } as (typeof args.items)[number])
+    const a = undoApprovalOf('u-bad', { args })
+    const { d } = await setupWith()
+    expect(d.approvable(a)).toBe(false)
+    expect(await d.decide(a, 'approve')).toBe(false)
   })
 
   it('confirms a reorganization by its tool, also with a preview it cannot draw', async () => {

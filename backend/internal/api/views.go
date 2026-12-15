@@ -160,7 +160,8 @@ type settingsModels struct {
 // ones (which must never embed file names); it is shown as untrusted text
 // either way and capped at maxGoalView. Error is the runner's fixed reason
 // text (agent.Reason*), safe to show. TriggerRef is the conversation id of
-// a chat job (a server-made id) and empty for every other job. EndedAt is
+// a chat job and the undone job's id of an undo job (server-made ids) and
+// empty for every other job. EndedAt is
 // when the job reached a terminal state (null while it is live); TokensIn
 // and TokensOut are the sums over its steps.
 type jobView struct {
@@ -198,6 +199,7 @@ type jobDetailView struct {
 	jobView
 	Steps  []stepView `json:"steps"`
 	Answer string     `json:"answer"`
+	Undo   *undoView  `json:"undo"`
 }
 
 // stepView is one timeline entry. Summary is tool-made text that can echo
@@ -395,6 +397,10 @@ type messageJobView struct {
 	PartialState  string  `json:"partial_state"`
 	Skill         string  `json:"skill"`          // the job's skill, "" without one
 	SkillExplicit *string `json:"skill_explicit"` // as in jobView
+	// Effects counts the job's executed changes (and those with an unknown
+	// outcome): above 0 the chat offers to undo them (the job's detail
+	// says whether that is possible).
+	Effects int `json:"effects"`
 }
 
 // sentView is the 202 of POST /conversations/{id}/messages. The message is

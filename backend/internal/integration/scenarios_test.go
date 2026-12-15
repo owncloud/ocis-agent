@@ -73,6 +73,7 @@ func TestDevStack(t *testing.T) {
 	t.Run("memory edit and conflict", func(t *testing.T) { scenarioMemory(t, h) })
 	t.Run("versions and trash restore, fake vs real", func(t *testing.T) { scenarioRestoreFakeVsReal(t, h) })
 	t.Run("conversation about a selection", func(t *testing.T) { scenarioSelection(t, h) })
+	t.Run("undo a task", func(t *testing.T) { scenarioUndo(t, h) })
 
 	if errs := h.llm.errors(); len(errs) > 0 {
 		t.Errorf("the fake model got requests it could not answer: %v", errs)

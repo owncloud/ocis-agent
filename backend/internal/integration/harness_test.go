@@ -671,6 +671,16 @@ func (h *harness) remove(p string) (int, error) {
 	return st, err
 }
 
+// trashed records that the sidecar moved a file this test created to the
+// trash, so the trash purge removes it like the test's own deletes.
+func (h *harness) trashed(p string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if deletablePath(p, h.created) {
+		h.deleted[p] = true
+	}
+}
+
 // etagOf is the ETag of a file ("" when it is missing).
 func (h *harness) etagOf(p string) (string, error) {
 	st, body, err := h.dav("PROPFIND", p, nil, map[string]string{"Depth": "0"})

@@ -216,7 +216,7 @@ func (g *Gate) Classify(ctx context.Context, claim store.Claim, env tools.Env, c
 	}); err != nil {
 		return Decision{}, fmt.Errorf("approvals: read the job's tools: %w", err)
 	}
-	if !sk.Allows(call.Tool) {
+	if !jobAllows(claim.Job, sk, call.Tool) {
 		return deny(NotAvailableText), nil
 	}
 	tool, ok := g.reg.Get(call.Tool)
@@ -259,6 +259,17 @@ func (g *Gate) Classify(ctx context.Context, claim store.Claim, env tools.Env, c
 		d.Kind = KindApprove
 	}
 	return d, nil
+}
+
+// jobAllows reports whether the job may call tool: files.undo only in an
+// undo job (whatever its skill says, also without one), an undo job
+// nothing else, and any other tool as the job's skill allows.
+func jobAllows(job store.Job, sk store.JobSkill, tool string) bool {
+	undoJob := job.TriggerKind == store.TriggerUndo
+	if tool == tools.UndoTool || undoJob {
+		return undoJob && tool == tools.UndoTool
+	}
+	return sk.Allows(tool)
 }
 
 // maxActionsLimit is the store's list maximum, so the largest cap the count

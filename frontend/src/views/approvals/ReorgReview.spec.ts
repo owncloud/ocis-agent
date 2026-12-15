@@ -5,7 +5,7 @@ import ReorgReview from './ReorgReview.vue'
 import { useDecisions, type Decisions } from './decisions'
 import { PLATFORM_KEY } from '../../platform'
 import { fakeServer, startStore } from '../../test/server'
-import { bigReorg, reorgApprovalOf, reorgArgs, reorgPreview } from '../../test/reorg'
+import { bigReorg, reorgApprovalOf, reorgArgs, reorgPreview, undoApprovalOf, undoPreview } from '../../test/reorg'
 import type { Approval } from '../../api/types'
 
 let wrapper: VueWrapper | undefined
@@ -372,5 +372,107 @@ describe('ReorgReview list', () => {
     expect(sec.find('h4').text()).toBe('Cannot be undone (1)')
     expect(sec.find('li').text()).toBe('Move /Downloads/a to /Downloads/b — it was changed since')
     expect(sec.find('input').exists()).toBe(false)
+  })
+
+  it('says that the cannot-undo list is cut off, with how many more there are', async () => {
+    const { w } = await setup(undoApprovalOf(`t${++seq}`))
+    const sec = w.find('.agent-reorg-cannot')
+    expect(sec.find('h4').text()).toBe('Cannot be undone (3)')
+    expect(sec.find('li').text()).toBe('New file /Docs/x.md — it was changed since')
+    expect(sec.find('.agent-reorg-cannot-more').text()).toBe('… and 2 more')
+  })
+})
+
+describe('ReorgReview of an undo', () => {
+  const undo = (over: Partial<Approval> = {}) => undoApprovalOf(`t${++seq}`, over)
+
+  it('says it undoes an earlier task and links to it, with the undo counts', async () => {
+    const { w } = await setup(undo())
+    expect(w.find('.agent-reorg-title').text()).toBe('Undo the changes of an earlier task')
+    const link = w.find('.agent-reorg-undone')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-tasks-job', params: { id: 'j-done' } })
+    expect(w.find('.agent-reorg-counts').text()).toBe(
+      '1 to the trash, 1 move back, 2 restored from the trash, 1 earlier version restored'
+    )
+    expect(w.find('.agent-reorg-hint').text()).toBe(
+      'Untick what you do not want. Unticking a restored folder also unticks everything that goes back into it.'
+    )
+  })
+
+  it('shows only the list, with a note, when the server left the trees out', async () => {
+    const { w } = await setup(undo({ preview: { ...undoPreview(), before: [], after: [], trees_omitted: true } }))
+    expect(w.find('.agent-reorg-trees').exists()).toBe(false)
+    expect(w.find('.agent-reorg-views').exists()).toBe(false)
+    expect(w.findAll('.agent-reorg-list > li')).toHaveLength(5)
+    expect(w.find('.agent-reorg-omitted').text()).toBe('This undo is too large to draw as trees; its changes are listed in order.')
+  })
+
+  it('has no undo title for a reorganization', async () => {
+    const { w } = await setup(fresh())
+    expect(w.find('.agent-reorg-title').exists()).toBe(false)
+    expect(w.find('.agent-reorg-undone').exists()).toBe(false)
+  })
+
+  it('marks restored items and earlier versions in the trees', async () => {
+    const { w } = await setup(undo())
+    const before = tree(w, 'before')
+    const after = tree(w, 'after')
+    expect(row(after, '/Docs/Old').find('.agent-tree-tag').text()).toBe('Restored from the trash')
+    expect(row(after, '/Docs/Old').classes()).toContain('agent-tree-row--restored')
+    expect(row(after, '/Docs/b.txt').find('.agent-tree-tag').text()).toBe('Restored from the trash')
+    expect(row(before, '/Docs/c.md').find('.agent-tree-tag').text()).toBe('Replaced by an earlier version')
+    expect(row(after, '/Docs/c.md').find('.agent-tree-tag').text()).toBe('Earlier version restored')
+    expect(row(after, '/Docs/c.md').classes()).toContain('agent-tree-row--version')
+    expect(row(before, '/Docs/New').find('.agent-tree-tag').text()).toBe('To the trash')
+    expect(row(after, '/Docs/Old/a.txt').find('.agent-tree-tag').text()).toBe('Moved here')
+  })
+
+  it('unticking a restored folder unticks what goes back into it', async () => {
+    const a = undo()
+    const { w, d } = await setup(a)
+    const after = tree(w, 'after')
+    await row(after, '/Docs/Old').find('.agent-tree-check').trigger('click')
+    expect(sorted(d().selection(a))).toEqual(['u3', 'u4', 'u5'])
+  })
+
+  it('lists the undo items in words', async () => {
+    const { w } = await setup(undo())
+    await w.findAll('button').find((b) => b.text() === 'List')!.trigger('click')
+    expect(w.findAll('.agent-reorg-list > li').map((li) => li.text())).toEqual([
+      'Restore from the trash /Docs/Old',
+      'Move /Docs/New/a.txt to /Docs/Old/a.txt',
+      'To the trash /Docs/New',
+      'Restore the earlier version /Docs/c.md',
+      'Restore from the trash /Docs/b.txt'
+    ])
+  })
+
+  it('names the kind of each change that cannot be undone, and shows an unknown one raw', async () => {
+    const { w } = await setup(
+      undo({
+        preview: {
+          ...undoPreview(),
+          cannot_undo: [
+            { id: 'a1', op: 'overwrite', path: '/Docs/o.md', reason: 'the earlier version was not found' },
+            { id: 'a2', op: 'copy', from: '/Docs/p', to: '/Docs/q', reason: 'it was changed since' },
+            { id: 'a3', op: 'delete', path: '/Docs/r', reason: 'it is no longer in the trash' },
+            { id: 'a4', op: 'create_folder', path: '/Docs/S', reason: 'made before undo existed' },
+            { id: 'a5', op: '<b>later</b>', path: '/Docs/t', reason: 'this kind of change cannot be undone' }
+          ],
+          cannot_undo_total: 5
+        }
+      })
+    )
+    const sec = w.find('.agent-reorg-cannot')
+    expect(sec.findAll('li').map((li) => li.text())).toEqual([
+      'Overwrite /Docs/o.md — the earlier version was not found',
+      'Copy /Docs/p to /Docs/q — it was changed since',
+      'Delete /Docs/r — it is no longer in the trash',
+      'New folder /Docs/S — made before undo existed',
+      '<b>later</b> /Docs/t — this kind of change cannot be undone'
+    ])
+    expect(sec.find('b').exists()).toBe(false)
+    expect(sec.find('.agent-reorg-cannot-more').exists()).toBe(false)
+    expect(sec.find('p').text()).toBe('These changes are not part of the undo and stay as they are.')
   })
 })

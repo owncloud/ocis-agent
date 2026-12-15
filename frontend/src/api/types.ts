@@ -146,8 +146,9 @@ export interface SettingsUpdate {
 export type JobState = 'queued' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled'
 
 // What started a job: a chat question, a scheduled review, a change in a
-// watched folder, or a review the user asked for.
-export type TriggerKind = 'chat' | 'schedule' | 'file_event' | 'manual'
+// watched folder, a review the user asked for, or an undo of an earlier
+// job.
+export type TriggerKind = 'chat' | 'schedule' | 'file_event' | 'manual' | 'undo'
 
 // What the model of a running job is doing: '' (nothing to show),
 // thinking (no visible text yet) or writing.
@@ -156,7 +157,7 @@ export type PartialState = '' | 'thinking' | 'writing'
 export interface Job {
   id: string
   trigger_kind: TriggerKind | (string & {})
-  trigger_ref: string // the conversation id of a chat job, else ''
+  trigger_ref: string // the conversation id of a chat job, the undone job's id of an undo job, else ''
   goal: string // untrusted, capped
   state: JobState | (string & {})
   attempt: number
@@ -189,9 +190,29 @@ export interface Step {
   created_at: string | null
 }
 
+// Why a job's changes cannot be undone now (JobUndo.reason): '' when they
+// can; treat an unknown code like nothing_to_undo.
+export type UndoReason =
+  | ''
+  | 'undo_job'
+  | 'not_ended'
+  | 'no_changes'
+  | 'undo_in_progress'
+  | 'made_before_undo'
+  | 'nothing_to_undo'
+
+// The undo state of a job (GET /jobs/{id}), computed by the server.
+export interface JobUndo {
+  effects: number // its executed changes (and those with an unknown outcome)
+  can_undo: boolean // POST /jobs/{id}/undo would be accepted now (the cooldown aside)
+  reason: UndoReason | (string & {})
+  job: { id: string; state: JobState | (string & {}) } | null // the newest undo of this job
+}
+
 export interface JobDetail extends Job {
   steps: Step[]
   answer: string // model text: untrusted, capped
+  undo?: JobUndo // absent from older servers: no undo offered
 }
 
 export type JobPage = Page<'jobs', Job>
@@ -210,10 +231,24 @@ export type Risk = 'read' | 'write' | 'destructive' | 'outward'
 
 export type ItemStatus = 'done' | 'skipped' | 'failed' | 'unknown'
 
-export type ItemOp = 'mkdir' | 'move' | 'trash'
+// The ops of the items of files.reorganize (mkdir, move, trash) and
+// files.undo (trash, move, restore from the trash, restore_version).
+export type ItemOp = 'mkdir' | 'move' | 'trash' | 'restore' | 'restore_version'
 
-// One item record of a call with items (files.reorganize); untrusted paths
-// and ETags, fixed reason. Empty fields are absent.
+// The kinds of change an undo proposal lists as not undoable
+// (preview.cannot_undo[].op): the op of a file tool (its name without
+// "files.") or of an item record.
+export type ChangeOp =
+  | ItemOp
+  | 'write_new'
+  | 'create_folder'
+  | 'copy'
+  | 'overwrite'
+  | 'delete'
+  | 'reorganize'
+
+// One item record of a call with items (files.reorganize, files.undo);
+// untrusted paths and ETags, fixed reason. Empty fields are absent.
 export interface ItemRecord {
   id: string
   op: ItemOp | (string & {})
@@ -223,6 +258,10 @@ export interface ItemRecord {
   etag_before?: string
   etag_after?: string
   trash_key?: string
+  file_id?: string
+  version?: string
+  ref?: string // files.undo: the reversed record (<approval id>/<record id>)
+  also?: string[] // files.undo: the other records the item reverses with it (one file changed several times)
   status: ItemStatus | (string & {})
   reason?: string
   // done because the state was found, not performed by that attempt (an
@@ -278,7 +317,7 @@ export type Decision = 'approve' | 'reject'
 export interface DecisionItem {
   id: string
   args_hash: string
-  items?: string[] // approve only these items (files.reorganize)
+  items?: string[] // approve only these items (files.reorganize, files.undo)
 }
 
 export interface Conversation {
@@ -305,6 +344,7 @@ export interface MessageJob {
   partial_state: PartialState | (string & {})
   skill: string // as in Job
   skill_explicit: string | null // as in Job: the user's choice in this message (what is inherited is Conversation.skill_choice)
+  effects?: number // the job's executed changes (absent from older servers)
 }
 
 export interface Message {

@@ -59,8 +59,8 @@ List routes refuse unknown, repeated or malformed query parameters with `400 inv
 
 ### Cooldowns and process limits
 
-- Enrol, renew, revoke, revoke-all and a review on request (`POST /proactive/run`) share one 5 s
-  cooldown per user (`429 rate_limited` with `Retry-After`). Unenrol is only rate-limited.
+- Enrol, renew, revoke, revoke-all, a review on request (`POST /proactive/run`) and an undo
+  (`POST /jobs/{id}/undo`) share one 5 s cooldown per user (`429 rate_limited` with `Retry-After`). Unenrol is only rate-limited.
 - Sending a chat message has a 1 s cooldown per user; a refused send uses it up too.
 - Creating a conversation with a selection has a 1 s cooldown per user of its own (each create
   costs up to 20 stats in oCIS); a refused selection uses it up too.
@@ -288,8 +288,9 @@ Query: `state` (`queued`, `running`, `waiting_approval`, `succeeded`, `failed`, 
 ```
 
 - `trigger_kind` is `chat` for chat jobs, `schedule` for a scheduled review, `file_event` for a
-  change in a watch folder and `manual` for a review on request; `trigger_ref` is the conversation
-  id of a chat job and empty for every other job.
+  change in a watch folder, `manual` for a review on request and `undo` for an undo of an earlier
+  job; `trigger_ref` is the conversation id of a chat job, the undone job's id of an undo job and
+  empty for every other job.
 - `goal` (untrusted, capped) is the user's text of a chat job or a server-made instruction.
 - `attempt` counts crashed runs, `runs` every claim.
 - `ended_at` is when the job reached a terminal state (null while live).
@@ -317,7 +318,8 @@ The job (fields as above) plus its timeline and final answer:
   "id": "…", "state": "succeeded", "…": "…",
   "steps": [{"n": 2, "kind": "tool", "tool": "files.list", "call_id": "c1", "status": "done",
              "tokens_in": 0, "tokens_out": 0, "summary": "…", "approval_id": "", "created_at": "…"}],
-  "answer": "…"
+  "answer": "…",
+  "undo": {"effects": 2, "can_undo": true, "reason": "", "job": null}
 }
 ```
 
@@ -327,11 +329,46 @@ charged like any other) or `tool` (a tool call, with `status` such as
 `done`, `failed`, `unknown`, `rejected` or `denied`). `summary` (untrusted, capped) is tool-made text; `answer` (untrusted, capped) is the model's final
 answer, empty while there is none.
 
+`undo` is the job's undo state, computed from the database: `effects` counts the changes of its
+approvals whose call executed or has an unknown outcome (the done and unknown item records of a
+call with records, else 1 per call; an undo's own call never counts), `can_undo` says whether
+`POST /jobs/{id}/undo` would be accepted now (the cooldown aside), `reason` is a fixed code when it
+would not (`undo_job`: the job is an undo itself; `not_ended`; `no_changes`; `undo_in_progress`;
+`made_before_undo`: its changes were made before undo existed and have no records;
+`nothing_to_undo`: every change was undone already or cannot be undone; `""` otherwise; treat
+unknown codes like `nothing_to_undo`) and `job` is the newest undo job of this job
+(`{"id", "state"}`, null without one).
+
 ### POST /agent-api/v1/jobs/{id}/cancel
 
 Empty body or `{}`. Cancels a job that has not ended and audits `job_cancelled`. `200` with the job.
 `409 conflict` if it has already ended. Its open approvals are settled to `expired` by the
 scheduler; a running worker stops at its next write.
+
+### POST /agent-api/v1/jobs/{id}/undo
+
+Empty body or `{}`. Queues an undo of the user's own ended job: a job with `trigger_kind` `undo`,
+`trigger_ref` the job's id and the fixed goal "Undo the file changes of an earlier task", audited
+as `job_undo_requested` (detail `job=<id>`). `202` with the new job; the queue is woken. The checks
+run in the inserting transaction: `404 not_found` for an unknown or another user's job, `409
+not_enrolled`, `409 job_not_ended`, `409 not_undoable` (the job is an undo itself), `409
+undo_in_progress` (an undo of the job is queued, running or waiting for approval) and `409
+nothing_to_undo` (no change is left that an undo could reverse). It shares the 5 s cooldown of the
+oCIS-bound actions and counts against no chat or proactive cap. It is accepted while the agent is
+paused or stopped (the job then waits).
+
+The undo job never calls the model and spends no tokens. At its first run it plans the undo from
+the item records of the job's changes (and of the job's earlier undo jobs) and the current files,
+newest change first, and asks for one `files.undo` approval (see [Undo proposals](#undo-proposals));
+nothing changes until it is approved. Once the approval is settled the job ends: `succeeded` with
+"Undo finished: N of M changes were undone." once anything was undone; `cancelled` when the undo was
+rejected or not approved in time (nothing changed); `failed` when it failed, its outcome is unknown or
+none of its items could be done (each with a fixed `error`, also the `answer`). With nothing left to
+undo it fails with "Nothing could be undone: …", when the changes could not be checked at all (an
+outage) with "The changes of the task could not be checked; try the undo again later.", and for a
+job that cannot be undone with "This task cannot be undone.". A rejected, partly approved, failed or
+cancelled undo blocks nothing: request it again and the plan is computed afresh, listing the
+changes already reversed as "already undone".
 
 ## Approvals
 
@@ -470,7 +507,8 @@ holds one record per approved item, in order, skipped and not run items included
 
 `path` (mkdir, trash) or `from`/`to` (move), `etag_before` (the approved source ETag),
 `etag_after` (the folder created or the moved item, read after the change; oCIS keeps a moved
-item's ETag), `trash_key` (always empty: oCIS answers a DELETE without the trash key), `status`
+item's ETag), `file_id` and `trash_key` of a trash item (its oCIS file id and the key of its
+trash entry, read before the DELETE), `status`
 `done`, `skipped`, `failed` or `unknown`, a fixed `reason`, and `observed` (below). Empty fields
 are left out.
 
@@ -501,6 +539,70 @@ tell (for example a new folder that also holds other items) makes the item, and 
 `unknown`. After a crash that left every item unrun the action is `failed` ("not run", its items not run are `skipped`, "not run: the job ended before this item"); once any
 item ran it is `unknown` with the records.
 
+### Undo proposals
+
+`files.undo` is an internal tool: only an undo job (trigger kind `undo`) may call it, the model
+never sees it, and the gate refuses it in every other job (and every other tool in an undo job).
+It always needs an approval. Its `args` are computed by the server:
+
+```json
+{"job": "<undone job id>", "items": [
+  {"id": "u1", "ref": "<approval id>/<record id>", "op": "restore", "path": "/D/b.txt", "key": "…"},
+  {"id": "u2", "ref": "…", "op": "move", "from": "/D/New/a.txt", "to": "/D/a.txt", "etag": "\"…\""},
+  {"id": "u3", "ref": "…", "op": "trash", "path": "/D/New", "etag": "\"…\"", "if_empty": true},
+  {"id": "u4", "ref": "…", "also": ["…"], "op": "restore_version", "path": "/D/c.md", "file_id": "…", "version": "…", "etag": "\"…\""}
+]}
+```
+
+The inverse of each change: a file written new, a folder created and a copy's destination go to
+the trash if unchanged (`etag`; a created folder only while it is empty, checked by listing it when
+the item runs, else `skipped`, "kept: the folder is not empty"); a move is moved back if the item
+is unchanged and its old path is free; an overwrite is reversed by restoring the version it
+superseded while the file still has the agent's ETag; a delete or a reorganize trash item is
+restored from the trash to its old path if that path is free. Moves out of a folder run before the
+folder's trash item. For a change whose outcome is uncertain only the safe inverses are planned
+(move back, restore from the trash). A change still executing (its outcome being checked) is listed
+as uncertain.
+
+The changes of one item in a job are undone together, by the net inverse bound to the item's
+current state (the job's calls in call order; a later change of the same item would otherwise make
+the inverse of an earlier one look changed): written and then overwritten goes to the trash once;
+overwritten twice gets the version from before the first overwrite back; moved a to b to c is moved
+from c to a; overwritten, moved and deleted is restored from the trash straight to its old path and
+then gets its earlier version back (a trash restore keeps the ETag); written and deleted again by
+the task needs nothing ("the task removed it again itself"). A folder moved back goes first when
+the job changed things below it after moving it, and those items then run at their paths in the
+old place; such a folder is checked by identity, since the job's own changes moved its ETag. `ref`
+names the newest change an item reverses and `also` (1 to 500 refs, only when there are more) the
+others; every ref appears once in a plan. At most 500 items and three quarters of the 512 KiB
+argument limit; the changes that do not fit are listed as "not in this undo (too many changes)".
+An item whose target lies in a folder an earlier item restores runs only after it. A delete whose
+trash key was not recorded (found gone by a reconcile) is matched by its original path and the
+newest entry deleted after the approval was decided.
+
+The preview is the reorganize preview (`items`, `before`, `after`, `paths`) with `"action":
+"undo"`, `job`, `counts` `{"trash", "move", "restore", "restore_version"}`, `trees_omitted` (true
+when the trees would make the preview too large: `before` and `after` are then empty and only the
+list is shown, so a plan always gets a preview) and the changes the plan leaves out:
+
+```json
+"cannot_undo": [{"id": "<approval id>", "op": "write_new", "path": "/D/x.md", "reason": "it was changed since"}],
+"cannot_undo_total": 1
+```
+
+`reason` is one of the fixed texts "made before undo existed", "the outcome of the change is
+uncertain", "it was changed since", "it no longer exists", "something else is at its old path",
+"it is no longer in the trash", "the earlier version was not found", "already undone", "it could
+not be checked", "not in this undo (too many changes); undo the task again for it", "this kind
+of change cannot be undone", "the task removed it again itself" and "the folder's contents changed
+since" (a copied or moved folder whose ETag moved). The list is capped at 1000 entries and at what
+fits in the 2 MiB preview (`cannot_undo_total` counts all; an entry with `op` `more` and no path
+stands for approvals beyond the 5000 that are read).
+Paths are untrusted. Partial approval (`items` in the decision), execution, item records,
+reconciliation and the stopped state work as for `files.reorganize`; the records of a `files.undo`
+call carry `ref` and `also`, and `op` `restore` (`path`, `trash_key`) and `restore_version` (`path`,
+`file_id`, `version`).
+
 ### GET /agent-api/v1/approvals
 
 Query: `state` (default `pending`; `all` or one of the states above), `job_id`,
@@ -517,7 +619,7 @@ One approval object.
 ### POST /agent-api/v1/approvals/{id}/decision
 
 Body `{"decision": "approve" | "reject", "args_hash": "<the args_hash shown>", "items": ["…"]}`;
-`items` (optional, at most 500 ids, only with `approve` and only for `files.reorganize`) approves
+`items` (optional, at most 500 ids, only with `approve` and only for `files.reorganize` and `files.undo`) approves
 those items of the proposal (see Reorganize proposals). `200` with the updated approval; the job
 resumes once none of its approvals is pending, and the workers are woken.
 Errors: `409 stale_arguments` (the hash is not the stored one: reload and show the approval again),
@@ -629,7 +731,7 @@ Message object:
 ```json
 {"id": "…", "role": "user", "content": "…", "job_id": "…", "created_at": "…",
  "job": {"id": "…", "state": "succeeded", "error": "", "partial": "", "partial_state": "", "skill": "",
-         "skill_explicit": null}}
+         "skill_explicit": null, "effects": 0}}
 ```
 
 `role` is `user`, `assistant` or `system`; `content` is untrusted (capped at 64 KiB). `job` is the
@@ -824,7 +926,7 @@ Event object: `{"seq", "ts", "job_id", "kind", "tool", "risk", "args_hash", "cre
 the user's own requests); `detail` is untrusted (capped at 2 KiB in the list). Kinds:
 `action_executed`, `agent_dormant`, `agent_paused`, `agent_resumed`, `approval_acknowledged`,
 `approval_decided`, `approval_expired`, `approval_requested`, `chat_message`,
-`conversation_deleted`, `job_cancelled`, `job_finished`, `memory_changed`, `memory_edited`,
+`conversation_deleted`, `job_cancelled`, `job_finished`, `job_undo_requested`, `memory_changed`, `memory_edited`,
 `policy_changed`, `policy_denied`, `proactive_skipped`, `proactive_started`, `skill_used`, `tampered`,
 `token_anomaly`, `token_created`, `token_deleted`, `token_expired`, `token_invalid`,
 `token_label_closed`, `token_renewed`, `token_revoked_all`, `tool_call`, `unenrolled`. No event holds a token value, hash or label.
@@ -912,6 +1014,10 @@ get `503 unavailable`.
 | `file_too_large` | 422 | The file is too large to open. |
 | `not_text` | 422 | The file is not UTF-8 text. |
 | `job_ended` | 409 | The job has already ended. |
+| `job_not_ended` | 409 | The task has not ended yet. |
+| `not_undoable` | 409 | An undo cannot be undone. |
+| `undo_in_progress` | 409 | An undo of this task is already queued, running or waiting for your approval. |
+| `nothing_to_undo` | 409 | Nothing of this task is left to undo. |
 | `stale_arguments` | 409 | The action is not the one you were shown; reload it. |
 | `already_decided` | 409 | This approval has already been decided. |
 | `inconsistent_selection` | 409 | Some selected items go into a new folder that is not selected; select that folder too or leave those items out. |

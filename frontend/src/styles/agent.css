@@ -347,6 +347,7 @@
 .agent-reorg-all.oc-button,
 .agent-reorg-all { font-size: var(--agent-font-xs); text-decoration: underline; }
 .agent-reorg-hint { flex-basis: 100%; font-size: var(--agent-font-xs); color: var(--oc-color-text-muted); }
+.agent-reorg-omitted { margin: 0 0 var(--agent-space-2); font-size: var(--agent-font-xs); color: var(--oc-color-text-muted); }
 .agent-reorg-trees {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -436,6 +437,9 @@ del.agent-tree-name { text-decoration: none; }
 .agent-tree-row--new > .agent-tree-name { font-weight: 600; }
 .agent-tree-row--new > .agent-tree-icon { color: var(--oc-color-swatch-primary-default); }
 .agent-tree-row--moved > .agent-tree-icon { color: var(--oc-color-swatch-success-default); }
+.agent-tree-row--restored > .agent-tree-icon { color: var(--oc-color-swatch-success-default); }
+.agent-tree-row--restored > .agent-tree-name { font-weight: 600; }
+.agent-tree-row--version > .agent-tree-icon { color: var(--oc-color-swatch-primary-default); }
 .agent-tree-row--trash > .agent-tree-name {
   text-decoration: line-through;
   text-decoration-color: var(--oc-color-swatch-danger-default);
@@ -483,7 +487,20 @@ del.agent-tree-name { text-decoration: none; }
 .agent-reorg-cannot { flex-direction: column; align-items: stretch; gap: var(--agent-space-1); }
 .agent-reorg-cannot h4 { margin: 0; font-size: var(--agent-font-s); }
 .agent-reorg-cannot ul { margin: 0; padding-left: var(--agent-space-4); }
+.agent-reorg-cannot p { margin: 0; }
+.agent-reorg-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--agent-space-1) var(--agent-space-3); }
+.agent-reorg-title { margin: 0; font-size: var(--agent-font-s); }
 .agent-item-line { min-width: 0; overflow-wrap: anywhere; }
 /* untrusted names and paths never reorder the text around them */
 .agent-bidi { unicode-bidi: isolate; }
 .agent-item-op { font-weight: 600; }
+
+/* chat: the quiet follow-up under the last message of a job that changed
+   files, linking to its task (where its changes can be undone) */
+.agent-msg-effects {
+  margin: calc(-1 * var(--agent-space-2)) 0 0;
+  padding-left: calc(2rem + var(--agent-space-2));
+  font-size: var(--agent-font-xs);
+  color: var(--oc-color-text-muted);
+  overflow-wrap: anywhere;
+}

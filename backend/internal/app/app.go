@@ -183,7 +183,7 @@ func Build(ctx context.Context, cfg config.Config, st store.Store, opts Options)
 		return nil, fmt.Errorf("app: tools: %w", err)
 	}
 	// a bad premade skill (or one naming an unknown tool) fails the start-up
-	if a.skills, err = skills.Premade(a.registry.Names()); err != nil {
+	if a.skills, err = skills.Premade(a.registry.ModelNames()); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a.retrySettle, a.shutdownRequeueDelay = retrySettle, retrySettle

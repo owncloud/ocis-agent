@@ -5,6 +5,7 @@ import { PLATFORM_KEY } from '../../platform'
 import { apiErr, gatewayErr, approvalOf, json } from '../../test/fixtures'
 import { fakeServer, startStore, type Handler } from '../../test/server'
 import { jobOf, jobsHandler, jobsState, stepOf, type JobsState } from '../../test/jobs'
+import type { JobUndo } from '../../api/types'
 import { useJobsStore } from '../../stores/jobs'
 
 let wrapper: VueWrapper | undefined
@@ -68,6 +69,7 @@ describe('JobDetail', () => {
     ['schedule', 'Scheduled review'],
     ['file_event', 'File change'],
     ['manual', 'Review on request'],
+    ['undo', 'Undo'],
     ['later_kind', 'later_kind']
   ])('names the trigger %s', async (kind, label) => {
     const { w } = await setup(jobsState({ jobs: [jobOf('j1', { trigger_kind: kind })] }))
@@ -324,5 +326,144 @@ describe('JobDetail during an outage', () => {
       c.path === '/approvals' && c.query.get('state') === 'all' ? json({ approvals: n++ === 0 ? [rec] : [], next_cursor: 'c' + n }) : undefined
     )
     expect(w.find('.agent-job-detail-results-more').text()).toBe('More results not shown.')
+  })
+})
+
+describe('JobDetail undo', () => {
+  const undoOf = (over: Partial<JobUndo> = {}): JobUndo => ({ effects: 3, can_undo: true, reason: '', job: null, ...over })
+  const withUndo = (u: JobUndo | undefined, over: Parameters<typeof jobOf>[1] = {}) =>
+    jobsState({ jobs: [jobOf('j1', { state: 'succeeded', ...over })], ...(u ? { undo: { j1: u } } : {}) })
+  const undoButton = (w: VueWrapper) => button(w, 'Undo changes')
+  const rateLimited = (seconds: number) =>
+    new Response(JSON.stringify({ error: { code: 'rate_limited', message: 'server text' } }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json', 'Retry-After': String(seconds) }
+    })
+
+  it('offers to undo the changes of an ended job, and says how many there are', async () => {
+    const { w } = await setup(withUndo(undoOf()))
+    expect(w.find('.agent-job-detail-undo-count').text()).toBe('This task made 3 changes to your files.')
+    expect(undoButton(w)).toBeDefined()
+    expect(w.find('.agent-job-detail-undo-hint').exists()).toBe(false)
+  })
+
+  it('offers nothing without an undo state (an older server) or without changes', async () => {
+    for (const st of [withUndo(undefined), withUndo(undoOf({ effects: 0, can_undo: false, reason: 'no_changes' }))]) {
+      const { w } = await setup(st)
+      expect(undoButton(w)).toBeUndefined()
+      expect(w.find('.agent-job-detail-undo').exists()).toBe(false)
+      w.unmount()
+      wrapper = undefined
+    }
+  })
+
+  it('never offers an undo of a live job, whatever the state says', async () => {
+    const { w } = await setup(withUndo(undoOf(), { state: 'running' }))
+    expect(undoButton(w)).toBeUndefined()
+  })
+
+  it('starts an undo after a confirmation, shows the new undo task and reads the job again', async () => {
+    const st = withUndo(undoOf())
+    const { w, server, platform } = await setup(st)
+    await undoButton(w)!.trigger('click')
+    await flushPromises()
+    expect(platform.confirm).toHaveBeenCalledTimes(1)
+    expect(platform.confirm.mock.calls[0][0]).toMatchObject({ title: 'Undo the changes of this task?', confirmText: 'Undo changes' })
+    expect(server.calls.filter((c) => c.method === 'POST' && c.path === '/jobs/j1/undo').map((c) => c.body)).toEqual([{}])
+    const started = w.find('.agent-job-detail-undo-started')
+    expect(started.attributes('role')).toBe('status')
+    expect(started.text()).toContain('An undo has started. Nothing changes until you approve it.')
+    const link = started.find('a')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-tasks-job', params: { id: 'undo-j1' } })
+    expect(link.text()).toBe('Open the undo task')
+    // the job read again: an undo is in progress, so no second one is offered
+    expect(server.count('GET', '/jobs/j1')).toBe(2)
+    expect(undoButton(w)).toBeUndefined()
+    // the undo in progress is the one just started: said once
+    expect(w.find('.agent-job-detail-undo-hint').exists()).toBe(false)
+  })
+
+  it('sends nothing when the confirmation is cancelled', async () => {
+    const { w, server, platform } = await setup(withUndo(undoOf()))
+    platform.confirm.mockResolvedValueOnce(false)
+    await undoButton(w)!.trigger('click')
+    await flushPromises()
+    expect(server.count('POST', '/jobs/j1/undo')).toBe(0)
+    expect(w.find('.agent-job-detail-undo-started').exists()).toBe(false)
+  })
+
+  it.each([
+    ['job_not_ended', 'The task has not ended yet. Its changes can be undone once it has ended.'],
+    ['not_undoable', 'This task is an undo itself, so it cannot be undone.'],
+    ['undo_in_progress', 'An undo of this task is already waiting, working or waiting for your approval.'],
+    ['nothing_to_undo', 'Nothing of this task is left to undo.'],
+    ['not_enrolled', 'The agent is not set up for you yet. Set it up first.']
+  ])('shows a fixed text for a refusal %s and reads the job again', async (code, text) => {
+    const st = withUndo(undoOf())
+    st.undoResponse = apiErr(409, code)
+    const { w, server } = await setup(st)
+    await undoButton(w)!.trigger('click')
+    await flushPromises()
+    expect(w.find('[role=alert]').text()).toBe(text)
+    expect(w.text()).not.toContain('server text')
+    expect(server.count('GET', '/jobs/j1')).toBe(2)
+  })
+
+  it('says when to try again during the cooldown', async () => {
+    const st = withUndo(undoOf())
+    st.undoResponse = rateLimited(4)
+    const { w } = await setup(st)
+    await undoButton(w)!.trigger('click')
+    await flushPromises()
+    expect(w.find('[role=alert]').text()).toBe('Too many requests. Wait a moment and try again. Try again in 4 seconds.')
+  })
+
+  it('shows a job that is gone', async () => {
+    const st = withUndo(undoOf())
+    st.undoResponse = apiErr(404, 'not_found')
+    const { w } = await setup(st)
+    await undoButton(w)!.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('This task no longer exists.')
+    expect(w.find('.agent-job-detail-goal').exists()).toBe(false)
+  })
+
+  it.each([
+    ['made_before_undo', "These changes can't be undone (made before undo existed)."],
+    ['nothing_to_undo', 'Nothing left to undo.'],
+    ['later_reason', 'Nothing left to undo.'],
+    ['not_ended', 'The changes can be undone once the task has ended.']
+  ])('explains why the changes cannot be undone: %s', async (reason, text) => {
+    const { w } = await setup(withUndo(undoOf({ can_undo: false, reason })))
+    expect(undoButton(w)).toBeUndefined()
+    expect(w.find('.agent-job-detail-undo-hint').text()).toBe(text)
+  })
+
+  it('links to the undo in progress', async () => {
+    const { w } = await setup(withUndo(undoOf({ can_undo: false, reason: 'undo_in_progress', job: { id: 'u7', state: 'waiting_approval' } })))
+    const hint = w.find('.agent-job-detail-undo-hint')
+    expect(hint.text()).toContain('An undo of these changes is in progress.')
+    const link = hint.find('a')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-tasks-job', params: { id: 'u7' } })
+    expect(link.text()).toBe('Open the undo task')
+  })
+
+  it('links to the last undo of a job that can be undone again', async () => {
+    const { w } = await setup(withUndo(undoOf({ job: { id: 'u6', state: 'succeeded' } })))
+    expect(undoButton(w)).toBeDefined()
+    const link = w.find('.agent-job-detail-undo-last')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-tasks-job', params: { id: 'u6' } })
+    expect(link.text()).toBe('Open the last undo')
+  })
+
+  it('links an undo task to the task it undoes, and offers no undo of it', async () => {
+    const st = withUndo(undoOf({ effects: 0, can_undo: false, reason: 'undo_job' }), { trigger_kind: 'undo', trigger_ref: 'j0' })
+    const { w } = await setup(st)
+    const link = w.find('.agent-job-detail-undone')
+    expect(JSON.parse(link.attributes('data-to')!)).toEqual({ name: 'agent-tasks-job', params: { id: 'j0' } })
+    expect(link.text()).toBe('Open the undone task')
+    expect(w.find('.agent-job-detail-conversation').exists()).toBe(false)
+    expect(undoButton(w)).toBeUndefined()
+    expect(w.find('.agent-job-detail-undo').exists()).toBe(false)
   })
 })

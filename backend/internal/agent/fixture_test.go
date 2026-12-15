@@ -675,6 +675,7 @@ func (t *countingTool) Execute(ctx context.Context, env tools.Env, args json.Raw
 
 // MultiRequest keeps what the wrapped tool reports (the reclaim hold).
 func (t *countingTool) MultiRequest() bool { return tools.IsMultiRequest(t.Tool) }
+func (t *countingTool) Internal() bool     { return tools.IsInternal(t.Tool) }
 
 type countingReconciler struct {
 	*countingTool
